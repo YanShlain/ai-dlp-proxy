@@ -1,3 +1,5 @@
+@AGENTS.md
+
 # Working in this repo
 
 - Load and follow the karpathy-guidelines skill for all coding work: state assumptions, ask
@@ -8,4 +10,5 @@
   the code, and show the result of running it.
 - The user is in an interview, often sharing the screen: keep answers short and plain, and say
   what you are about to do before long-running steps.
+- Job documents for the DLP proxy are in `docs/ai-dlp-proxy/` (design, walkthrough, progress).
 - Never commit secrets. Don't push or open pull requests unless the user asks.

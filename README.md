@@ -1,83 +1,69 @@
-<!-- code-factory-template: the code factory replaces this README with the project's own at the end of a job -->
-# Code factory template
+# AI DLP Proxy
 
-A starting repo for live or take-home coding interviews where you build a working application with
-AI tools such as Claude Code, often while sharing your screen.
+A local HTTP/HTTPS proxy that sits between a client (for example Claude Code) and AI services. It looks inside request bodies for email addresses and US Social Security Numbers and, per a YAML policy, redacts them, blocks the request or only logs them, before anything leaves the machine. It is a small version of an endpoint DLP agent.
 
-It carries a **code factory**: a Claude Code skill and seven agents that take a brief through
-clarifying questions, an approved plan, a design, locked acceptance tests, a parallel build, a
-deterministic quality gate, an independent review and a written walkthrough. You stay in control:
-the factory asks you the questions to put to the interviewer, and nothing is built before you
-approve the plan.
+## Job: ai-dlp-proxy
 
-## Use it
+### What it does
 
-1. On GitHub, click **Use this template** and create a repo for the interview (public or private).
-2. Clone it and check your machine: `.claude/skills/code-factory/check-env.ps1` on Windows, or
-   `bash .claude/skills/code-factory/check-env.sh` elsewhere.
-3. Open Claude Code in the repo and confirm that you trust the folder. The builders' guard and
-   self-check are hooks in `.claude/settings.json`, and Claude Code runs a repo's hooks only
-   after you trust it. Then start the progress board: `/code-factory dashboard`.
-4. Give it the brief: `/code-factory <brief text>` or `/code-factory path/to/brief.md`.
+- Listens on `127.0.0.1:3636`. Plain HTTP requests are inspected and forwarded.
+- For `CONNECT` to a host in `ai_hosts` (default `api.anthropic.com`, `api.openai.com`) it does a TLS man-in-the-middle with its own local CA and inspects each request. Other hosts are tunneled untouched.
+- Each type (`email`, `ssn`) has an action in `config.yaml`: `redact` (replace with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forward), `block` (403 with the data types found, never the values) or `log`. Block beats redact, and redact beats log.
+- JSON bodies are scanned on keys and string values and stay valid JSON. Other bodies are scanned as UTF-8 text. Content-Length is fixed after a change, and chunked and gzip/deflate bodies are decoded first.
+- A body over `max_body_bytes` (default 10 MiB) gets 413 and is never forwarded. Unknown `Content-Encoding` gets 415.
+- Logs hold only type, count, host and a masked hint such as `j***@example.com`. If the scan code crashes, the original request is forwarded and the error class is logged (fail open).
 
-[docs/INTERVIEW.md](docs/INTERVIEW.md) is the checklist for before, during and after the interview.
-
-To use the factory in other repos too, install it into `~/.claude` with
-`python .claude/skills/code-factory/install-global.py`. A personal skill wins over a repo's
-own copy of the same name, so run it again after you change the factory here.
-
-## What it builds
-
-Small applications, backend only or full stack. The default stack is Python with FastAPI and uv,
-React with TypeScript and Vite, SQLite, and Docker Compose. The factory proposes it and asks you to
-confirm it. The code goes at the repo root:
+### Run
 
 ```
-backend-only                       full stack
-pyproject.toml  app/  tests/       backend/   frontend/   e2e/
-Dockerfile                         docker-compose.yml
-docs/<job>/   the factory's documents: requirements, plan, design, tests, reviews, walkthrough
+uv sync
+uv run dlp-proxy --config config.yaml              # Ctrl+C stops cleanly
+uv run dlp-proxy --config config.yaml --print-ca-path
 ```
 
-## How it works
+No Docker and no Kubernetes: the proxy has to run on the same machine as the client.
 
-| Stage | What happens | What you see |
-|---|---|---|
-| Intake | Requirement discovery: up to 8 functional questions to ask the interviewer aloud (one decision each, with a default and what it changes), plus one table of non-functional targets and defaults to confirm in a single reply (latency, scale, durability, consistency, security, observability, stack, storage, how it runs) | `requirements.md` with numbered `FR-n` and measurable `NFR-n` |
-| Plan | You approve the plan. Anything left out to save time is listed under `## Skipped`, approved by the interviewer | `plan.md` |
-| Spec | Design doc citing every `FR`/`NFR`; each failure mode states its exact trigger and expected result | `design.md`, `workplan.md` |
-| Tests | Acceptance and risk tests written before the code, checked to fail, then hash-locked | `tests.md` |
-| Build | One builder per service, in parallel. Builders may add their own unit tests in `tests/builder/` | `build-<service>.md` |
-| Gate | Lint, strict types, all tests, a smoke boot, and contract fuzzing: generated requests against the API's OpenAPI schema; any 5xx or a hang fails. Full stack adds browser tests of the running app | `rounds/N/checks.md` |
-| Review | Independent check against the brief, a critical-logic list for you to audit, and an audit of the risk tests; a test that can't fail goes back to the test writer | `rounds/N/review.md` |
-| Report | Walkthrough for the deep dive; README, AGENTS.md and CLAUDE.md are rewritten every cycle | `walkthrough.md` |
-| Containers | Docker Compose (and Kubernetes if asked) start once; required when the requirements ask for containers | `rounds/N/package.md` |
+### Use
 
-A change request (`/code-factory followup`) goes through intake and plan approval again; your own
-code edits are re-checked with `/code-factory regate`.
+Claude Code through the proxy, with TLS verification left on:
 
-Algorithm puzzles are out of scope for the factory. Solve those in a plain Claude Code chat in the
-same repo; `CLAUDE.md` still applies.
+```
+# PowerShell
+scripts/claude-via-proxy.ps1
+# bash
+scripts/claude-via-proxy.sh
+```
 
-## What is inside
+They set `HTTPS_PROXY=http://127.0.0.1:3636` and `NODE_EXTRA_CA_CERTS=<path to ca.pem>`, then run `claude`. Try the prompt `My email is jane.doe@example.com and my SSN is 123-45-6789`. With the sample config (`email: redact`, `ssn: block`) Claude Code shows a 403 `blocked_by_dlp`. With both on `redact`, the model sees `[REDACTED_EMAIL]` and `[REDACTED_SSN]`.
 
-| Path | Purpose |
-|---|---|
-| `.claude/skills/code-factory/` | The orchestrator (`SKILL.md`), the state machine and gate scripts, the dashboard |
-| `.claude/agents/cf-*.md` | Intake, spec writer, test writer, backend and frontend builders, reviewer, explainer |
-| `.claude/settings.json` | Builder hooks: the write guard and the gate check before a builder finishes |
-| `.claude/skills/karpathy-guidelines/` | Coding guidelines every agent follows |
-| `CLAUDE.md` | Rules for any Claude Code session in the repo |
-| `docs/INTERVIEW.md` | Interview checklist |
+Plain HTTP example:
 
-Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), Node.js 20+ for full-stack jobs,
-`ruff`, `mypy` and `pytest` (`python -m pip install --user ruff mypy pytest`), and Docker when the
-job runs in containers. The gate downloads its contract fuzzer
-([Schemathesis](https://schemathesis.readthedocs.io)) and, for full-stack jobs, a browser on
-first use.
+```
+curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
+  -d '{"m":"mail jane@example.com"}' http://example.com/
+```
 
-## License
+### Tests
 
-GPLv3, see [LICENSE](LICENSE). The dashboard is adapted from
-[zazencodes-season-3](https://github.com/zazencodes/zazencodes-season-3) (GPLv3), which also inspired
-the factory's design. The karpathy-guidelines skill is MIT licensed.
+```
+uv run pytest -q                 # 169 tests, about 20 s
+uv run ruff check .
+uv run mypy --strict app tests
+```
+
+### Architecture
+
+Nine flat modules in `app/`: `config.py` (YAML plus pydantic), `detectors.py` (email and SSN regexes), `scan.py` (JSON or text, redact, masked hints), `policy.py` (`decide`), `http1.py` (parsing, bounded body reading, response relay), `mitm.py` (CA and per-host leaf certs), `server.py` (listener, CONNECT, pipeline, shutdown), `logs.py`, `main.py` (CLI and a small ASGI shim used by the quality gate). Storage is none: only `data/ca/ca.pem` and `ca-key.pem` are written. Bodies of 64 KiB or more are scanned in a worker thread so the event loop stays free.
+
+Email trade-offs: the pattern catches normal addresses, including plus-addressing and subdomains. It misses quoted local parts, IP-literal domains and non-ASCII addresses, and accepts some RFC-invalid forms such as `a..b@x.io`. Over-matching costs a redaction, under-matching costs a leak. SSN rules are in `docs/ssn.md`.
+
+Not built (and how it would be): HTTP/2 and WebSocket, response and URL scanning, more PII types, metrics, other encodings, streaming scan of huge bodies. See `docs/ai-dlp-proxy/walkthrough.md`.
+
+Details: `docs/ai-dlp-proxy/` (`design.md`, `walkthrough.md`, `progress.md`).
+
+## Requirements
+
+- Python 3.12 or newer
+- uv
+- Claude Code (Node) for the demo
+- Docker and Node are not needed to run or test the proxy

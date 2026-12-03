@@ -255,10 +255,59 @@ it for a smoke boot check. It is not part of the proxy path.
 
 ## 8. How I worked and time spent
 
-I built this with Claude Code as a pair programmer, test-first: requirements and a design with an
-explicit failure-mode list, then acceptance and risk tests written before the code, then the
-implementation, then automated checks (pytest, ruff, `mypy --strict`) and a review pass for each
-version. I made the design decisions, wrote parts of the code myself (the tunnel idle rule, the
-upstream response timeout, the kept headers), and reviewed all of it.
+Everything here was built with Claude Code, driven by **code-factory**, a Claude Code skill I
+built for this kind of task. It is not part of this repo, so here is how it works.
 
-Time spent: about 5 hours, on 3 December 2026.
+### The code-factory concept
+
+Code-factory treats an AI coding agent as a small software team that runs a fixed, test-first
+(ATDD) pipeline. Each stage has its own subagent with a narrow role and limited tools. The
+orchestrator never writes code itself. It hands each stage to the right agent and moves the job
+forward only when that stage's evidence exists.
+
+```
+brief -> intake -> [I approve the plan] -> spec -> tests -> build -> gate -> review -> report
+           ^ clarifying questions             (locked)          (deterministic)
+```
+
+1. **Intake** reads the brief, asks clarifying questions until the requirements are clear (for
+   example: what happens to a body over the scan limit, whether JSON keys are scanned, and the
+   shape of the 403), then writes numbered requirements (FR-n, NFR-n) and a plan.
+2. **Human gate:** nothing is built until I approve the plan. The decisions stay mine.
+3. **Spec writer** turns the plan into [`docs/design.md`](docs/design.md): contract, invariants,
+   security, acceptance scenarios and a **failure-mode list** (FM-n).
+4. **Test writer** writes the acceptance tests from the spec **before any code exists**, with one
+   risk test per failure mode. These tests are then **locked**: the gate checks a hash, so the
+   builder cannot weaken a test to make it pass.
+5. **Builder** implements the code until the locked tests pass. Its own extra tests go in
+   `tests/builder/`.
+6. **Gate:** a deterministic script, not an AI. It runs `uv sync`, ruff, `mypy --strict` and
+   pytest, then a smoke boot and a contract fuzz (the reason for the small ASGI app in
+   `app/main.py`), and checks the test lock. A failure sends the job back to the builder with the
+   output.
+7. **Reviewer:** an independent agent that looks for correctness and concurrency bugs, trust
+   boundary and protocol issues, test gaming and bloat. It lists the critical logic I must audit
+   myself. Its findings start another build round.
+8. **Report:** a walkthrough of the decisions, what fails first at scale, the risk-to-test map and
+   likely interview questions.
+
+A change request after a finished job goes through the same pipeline as a **follow-up**: intake,
+my approval, new locked tests, gate, review. This repo went through three versions:
+
+- **v1:** the brief, in several gate and review rounds.
+- **v2:** Content-Type sniffing and the repeated Content-Type check. The reviewer showed that
+  JSON labelled `text/plain` was text-scanned, so an escaped `@` passed, and offered two fixes.
+  I chose both.
+- **v3:** recorded three fixes I made by hand: the tunnel idle rule, keeping Host and
+  Content-Type, and the separate upstream response timeout.
+
+In this repo you can see it in the locked acceptance and risk tests (`tests/`, one FM test per
+failure mode), the builder tests (`tests/builder/`), and the IDs in `docs/design.md`. The
+factory's working files (agent prompts, round reports) are left out of the repo.
+
+**My part:** answering intake's questions, approving the plans, deciding on the reviewer's
+findings, writing the v3 fixes, and reviewing the code and the critical logic the reviewer flagged.
+
+### Time spent
+
+About 2 to 3 hours of my own time, spread over one day (3 December 2026).

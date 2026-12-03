@@ -112,6 +112,21 @@ pinned to `http/1.1`, and `Upgrade` gets 501).
 `SSLContext` per host. The cache does check-and-insert with no `await` in between, so concurrent
 first requests to one host create exactly one certificate.
 
+**Decision: where the CA key lives.** In this exercise the CA private key is a file in
+`data/ca/` (`ca-key.pem`, owner-only where the OS supports it). That is simple, but anyone who
+reads the file can intercept this machine's traffic to the AI hosts. In production the key does
+not sit on disk:
+
+- It is kept in a **secrets store**: AWS Secrets Manager (access control, audit and rotation) or
+  HashiCorp Vault. For stronger protection use AWS KMS or CloudHSM, where the key never leaves the
+  hardware and the proxy asks it to sign.
+- Only the **private key** is secret. The CA certificate is public: clients need it to trust the
+  proxy, so it is distributed to them (for example by MDM) and is not stored in the vault.
+- **One CA per device, short-lived.** A company root CA, kept in the vault, signs a short-lived CA
+  for each device, so one stolen key exposes one machine for a short time.
+- The proxy gets access to the store through its own service identity, not a shared password,
+  and the CA is trusted only in the client that is inspected, never in the system store.
+
 **Body pipeline** (`app/http1.py`, `app/scan.py`).
 
 - The body is read in full and decoded (chunked, gzip, deflate). Size is counted on the decoded

@@ -47,6 +47,11 @@ a limitation, and it is documented in SOLUTION.md.
 **The trade-off to say out loud.** Anyone who can make a body bigger than the limit bypasses the
 scan. That is why each skip is logged as an error and should raise an alert.
 
+**Decision (Yan): two lanes.** Small bodies are scanned in the proxy. Big bodies or attachments
+go to a separate process (a Python process pool first, a worker service later), so a slow scan
+cannot freeze the proxy. Use it only above a size threshold, set from a benchmark, with a timeout.
+It is recorded in SOLUTION.md as a design decision, not built.
+
 **Production.** Send big bodies to a separate scanner service (a worker pod with a queue and a
 timeout), or scan as a stream in overlapping pieces. The overlap must be at least as long as the
 longest match, or a secret split across two pieces is missed. For JSON, cut only at safe points.

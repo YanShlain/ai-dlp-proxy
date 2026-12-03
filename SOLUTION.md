@@ -174,6 +174,23 @@ fail-open forward.
 regexes are linear-time (ASCII classes, anchoring lookbehinds, no nested quantifiers). A test
 checks that a small request is answered in under 1 s while a 5 MiB body is being scanned.
 
+**Decision: two lanes for scanning (design, not built yet).** `asyncio.to_thread` does not fully
+protect the event loop, because `re` holds the GIL: in my measurement a hostile 10 MiB body froze
+the proxy for about 1.3 s. The fix I would build is to split traffic by size:
+
+- **Fast lane:** normal small bodies are scanned inside the proxy, as now.
+- **Slow lane:** a body over a size threshold (starting point: the current 64 KiB offload size,
+  to be set from a latency benchmark, not guessed) is scanned in a **separate process**: a Python
+  `ProcessPoolExecutor` first, and later a worker service that scales on its own. That process has
+  its own memory and its own GIL, so a slow or crashing scan cannot freeze or kill the proxy.
+- **Costs:** the body is copied to the other process, so use it only above the threshold. Give the
+  slow lane its own timeout and limit on running scans. If it times out, the choice between fail
+  open and fail closed is the same one as for oversized bodies, and it is logged.
+
+Why not now: it adds a pool to start, stop and size, and the brief asks for clean code over
+features. The in-process thread is enough for the brief's multi-MB bodies, and the limit is listed
+in section 4.
+
 **Logging** (`app/logs.py`). One JSON line per request: host, method, action, counts per type, at
 most 3 masked hints (`j***@example.com`, `***-**-6789`), status and duration. No path, query,
 header values or `str(exc)` are ever logged, and the 403 body names types only.
@@ -268,8 +285,8 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
   least as long as the longest match), and a global in-flight byte budget that answers 503 under
   memory pressure. Oversized bodies would go to a **separate scanner service** (a worker pod with
   a queue, a timeout and its own fail-open or fail-closed choice) instead of being skipped.
-- **CPU:** a process pool for large scans (`re` and `json` hold the GIL), and an upstream
-  connection pool per host.
+- **CPU:** the two-lane design from section 2: big scans go to a separate process or worker
+  service (`re` and `json` hold the GIL), and an upstream connection pool per host.
 - **Policy and detectors** delivered and updated centrally, with per-app and per-user rules.
   More detectors (cards, keys and tokens, source code) and context scoring.
 - **CA lifecycle:** per-device CA in the OS key store (non-exportable key), rotation, and

@@ -85,7 +85,10 @@ Prompt: `My email is jane.doe@example.com and my SSN is 123-45-6789`
   prompt. Run `/clear` to continue.
 - With both types on `redact`, the model receives `[REDACTED_EMAIL]` and `[REDACTED_SSN]`, and the
   proxy logs one line such as:
+
   `{"event":"request","host":"api.anthropic.com","method":"POST","action":"redact","types":{"email":1,"ssn":1},"hints":{"email":["j***@example.com"],"ssn":["***-**-6789"]},"status":200,...}`
+
+  ![Claude Code receives the redacted prompt](docs/demo-redact.png)
 
 ## 2. Design choices
 

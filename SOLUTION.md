@@ -81,10 +81,8 @@ Prompt: `My email is jane.doe@example.com and my SSN is 123-45-6789`
 
   Claude Code adds "Please run /login" to any 403, because it reads a 403 as an auth problem.
   A later prompt in the same conversation is blocked too, even after `/login`: Claude Code
-  resends the whole history, which still contains the first prompt. The screenshot shows the
-  first version of the message; the proxy's text now says this directly: *Blocked by the DLP
-  proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the
-  conversation (in Claude Code: /clear), because the history is resent with every message.*
+  resends the whole history, which still contains the first prompt. That is why the proxy's
+  message says the login is fine and tells the user to clear the conversation.
 - With both types on `redact`, the model receives `[REDACTED_EMAIL]` and `[REDACTED_SSN]`, and the
   proxy logs one line such as:
 

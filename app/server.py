@@ -260,10 +260,12 @@ class ProxyServer:
                     )
                     up_writer.write(head + data)
                     await up_writer.drain()
-                resp = await http1.read_response_head(up_reader, self._timeout)
+                # The model may think for minutes before the head: its own, longer timeout.
+                wait = self._config.upstream_response_timeout_seconds
+                resp = await http1.read_response_head(up_reader, wait)
                 while 100 <= resp.status < 200:  # interim responses are relayed as they come
                     writer.write(resp.raw)
-                    resp = await http1.read_response_head(up_reader, self._timeout)
+                    resp = await http1.read_response_head(up_reader, wait)
             except (OSError, TimeoutError, EOFError, ValueError, asyncio.LimitOverrunError) as exc:
                 logs.upstream_error(host, exc)
                 await self._send_error(writer, BadGateway())

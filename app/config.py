@@ -40,6 +40,8 @@ class Config(BaseModel):
     max_body_bytes: int = Field(10_485_760, ge=1)
     ca_dir: Path = Field(default_factory=_default_ca_dir)
     idle_timeout_seconds: float = Field(60, gt=0)
+    # Wait for the upstream response head: a non-streaming model call can think for minutes.
+    upstream_response_timeout_seconds: float = Field(600, gt=0)
     shutdown_grace_seconds: float = Field(5, ge=0)
 
     @field_validator("ai_hosts")

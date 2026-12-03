@@ -32,6 +32,9 @@ HOP_BY_HOP = frozenset(
         "expect",
     }
 )
+# End-to-end headers a client's Connection list may not remove: without them the upstream gets
+# no Host, or reads the body as a different type than the proxy scanned.
+_KEEP = frozenset({"host", "content-type"})
 _DECODERS = {"gzip": 31, "deflate": 15}  # zlib wbits: gzip wrapper, zlib wrapper
 
 
@@ -244,7 +247,7 @@ def _decode(raw: bytes, wbits: int, limit: int) -> bytes:
 
 def upstream_head(req: Message, path: str, authority: str, body: Body, data: bytes) -> bytes:
     """Upstream request head built from the final body bytes (FR-9, FM-15)."""
-    drop = HOP_BY_HOP | req.tokens("connection") | {"content-length"}
+    drop = HOP_BY_HOP | (req.tokens("connection") - _KEEP) | {"content-length"}
     if body.decoded:
         drop |= {"content-encoding"}
     lines = [f"{req.start[0]} {path} HTTP/1.1"]

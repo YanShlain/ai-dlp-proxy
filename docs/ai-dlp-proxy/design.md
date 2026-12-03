@@ -136,7 +136,8 @@ Layout conventions the builder and the gate rely on:
 | Concurrent connections | 100 on one process. The test uses 20 parallel requests. | NFR-3, FR-1 |
 | Max request body | 10 485 760 bytes (10 MiB) by default, configurable with `max_body_bytes` (≥ 1). Counted on the decoded body. `== limit` is accepted and `limit + 1` gets 413. | FR-16 |
 | Max request head | 65 536 bytes (request line plus headers). Above that the answer is 431. | NFR-9 |
-| Idle timeout | 60 s (`idle_timeout_seconds`), applied to client reads, upstream connect and upstream reads | NFR-9 |
+| Idle timeout | 60 s (`idle_timeout_seconds`), applied to client reads, upstream connect and upstream body reads | NFR-9 |
+| Upstream response wait | 600 s (`upstream_response_timeout_seconds`), the wait for the upstream response head only: a non-streaming model call can think for minutes before it answers | NFR-9 |
 | Shutdown grace | 5 s (`shutdown_grace_seconds`) | FR-15 |
 | Offload threshold | Bodies of 65 536 bytes or more are scanned in a worker thread (`asyncio.to_thread`); the sniff and the extra `json.loads` happen inside that call. Smaller bodies are scanned inline. | FR-7, NFR-2 |
 | Data types | exactly `email`, `ssn` | FR-10 |
@@ -347,6 +348,7 @@ policy:                         # required; exactly the keys email and ssn
 max_body_bytes: 10485760        # optional, >= 1
 ca_dir: data/ca                 # optional; default $DATA_DIR/ca (DATA_DIR default "data")
 idle_timeout_seconds: 60        # optional, > 0
+upstream_response_timeout_seconds: 600  # optional, > 0
 shutdown_grace_seconds: 5       # optional, >= 0
 ```
 

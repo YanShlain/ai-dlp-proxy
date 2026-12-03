@@ -163,7 +163,10 @@ class ProxyServer:
     async def _send_error(
         self, writer: asyncio.StreamWriter, err: ProxyError, data_types: list[str] | None = None
     ) -> None:
-        writer.write(http1.error_response(err.status, err.err_type, err.message, data_types))
+        message = err.message
+        if isinstance(err, http1.Blocked) and data_types:
+            message = http1.blocked_message(data_types)
+        writer.write(http1.error_response(err.status, err.err_type, message, data_types))
         with contextlib.suppress(OSError, TimeoutError):
             async with asyncio.timeout(self._timeout):
                 await writer.drain()

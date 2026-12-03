@@ -80,9 +80,11 @@ Prompt: `My email is jane.doe@example.com and my SSN is 123-45-6789`
   ![Claude Code request blocked by the proxy](docs/demo-block.png)
 
   Claude Code adds "Please run /login" to any 403, because it reads a 403 as an auth problem.
-  The message after it comes from the proxy. A later prompt in the same conversation is blocked
-  too, even after `/login`: Claude Code resends the whole history, which still contains the first
-  prompt. Run `/clear` to continue.
+  A later prompt in the same conversation is blocked too, even after `/login`: Claude Code
+  resends the whole history, which still contains the first prompt. The screenshot shows the
+  first version of the message; the proxy's text now says this directly: *Blocked by the DLP
+  proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the
+  conversation (in Claude Code: /clear), because the history is resent with every message.*
 - With both types on `redact`, the model receives `[REDACTED_EMAIL]` and `[REDACTED_SSN]`, and the
   proxy logs one line such as:
 
@@ -128,7 +130,7 @@ first requests to one host create exactly one certificate.
 block > redact > log. A block is decided before any upstream socket is opened, so a blocked
 request sends zero bytes upstream. The 403 body uses an Anthropic-style error envelope that
 Claude Code displays:
-`{"type":"error","error":{"type":"blocked_by_dlp","message":"Request blocked: contains sensitive data","data_types":["email","ssn"]}}`
+`{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`
 
 **Fail open, but only on a crash.** If the scan code raises, the original request is forwarded and
 `inspection_error` is logged with the exception class name only. Everything else that cannot be
@@ -205,8 +207,9 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
   completely.
 - **A block sticks to the conversation.** Chat clients resend the full history, so one blocked
   message blocks every later turn until the user clears the conversation. The 403 is also shown
-  as an auth error ("Please run /login"). In production I'd return a clearer, client-specific
-  message, or redact the old turn and block only the new one.
+  with Claude Code's "Please run /login" hint, which the brief's 403 triggers. The 403 message
+  says the login is fine and how to recover. In production I'd rather redact the old turn and
+  block only the new one, or use a status code that the client doesn't read as an auth error.
 - **Cert-pinned clients** fail the MITM handshake. There is no automatic fallback to a tunnel.
 - **Masked hints** reveal the first character of the local part (`a***@x.io`).
 - **Long head wait.** The 600 s wait for a response head does not notice a client that has already

@@ -84,7 +84,11 @@ async def test_example_block_returns_403_envelope_and_sends_nothing(
         "type": "error",
         "error": {
             "type": "blocked_by_dlp",
-            "message": "Request blocked: contains sensitive data",
+            "message": (
+                "Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. "
+                "Remove the data and clear the conversation (in Claude Code: /clear), because "
+                "the history is resent with every message."
+            ),
             "data_types": ["email", "ssn"],
         },
     }

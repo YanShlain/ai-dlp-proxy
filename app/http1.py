@@ -51,7 +51,18 @@ class BadRequest(ProxyError):
 
 
 class Blocked(ProxyError):
-    status, err_type, message = 403, "blocked_by_dlp", "Request blocked: contains sensitive data"
+    status, err_type = 403, "blocked_by_dlp"
+    message = "Blocked by the DLP proxy: the request contains sensitive data"
+
+
+def blocked_message(data_types: list[str]) -> str:
+    """The 403 text: type names only, never values. Claude Code shows any 403 with a
+    "Please run /login" hint and resends the whole history, so say how to recover."""
+    return (
+        f"Blocked by the DLP proxy: the request contains {', '.join(data_types)}. "
+        "Your login is fine. Remove the data and clear the conversation "
+        "(in Claude Code: /clear), because the history is resent with every message."
+    )
 
 
 class BodyTooLarge(ProxyError):

@@ -24,7 +24,7 @@ the code; `tests/builder/` holds extra internal tests added during implementatio
 - FR-8 JSON bodies: scan string values and object keys (on the decoded string), replace inside them, and re-serialize so the result is valid JSON. If redaction makes two keys in one object equal, the later one wins (documented in the README). Non-JSON bodies are scanned as UTF-8 text. Decisions already implemented: JSON that cannot be re-encoded or is nested too deeply gets 400 (row 15); bare NaN/Infinity is parsed and scanned (row 16); JSON is decoded as `utf-8-sig`, and JSON declared in UTF-16 or another charset gets 400 (row 17).
 - FR-9 After a change, Content-Length is correct. Chunked request bodies are decoded, scanned and forwarded correctly (re-sent with a correct Content-Length).
 - FR-10 The YAML policy file maps each type (`email`, `ssn`) to `redact`, `block` or `log`. Every type must be listed. A missing file, an unreadable or invalid file, a missing type, an unknown type or an unknown action is a startup error (non-zero exit, clear message). Across the types found in one request, block beats redact, and redact beats log.
-- FR-11 `redact` replaces each match with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forwards. `block` returns 403 with an Anthropic-style error envelope listing the data types found, never the values; nothing goes upstream. `log` forwards unchanged and logs. Proposed body: `{"type":"error","error":{"type":"blocked_by_dlp","message":"Request blocked: contains sensitive data","data_types":["email","ssn"]}}`.
+- FR-11 `redact` replaces each match with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forwards. `block` returns 403 with an Anthropic-style error envelope listing the data types found, never the values; nothing goes upstream. `log` forwards unchanged and logs. Proposed body: `{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`.
 - FR-12 Logs contain only type, count, host and a masked hint (e.g. `a***@example.com`, `***-**-1234`). Never a full value.
 - FR-13 Fail open: if inspection code raises, forward the original request unchanged and log the error (no values).
 - FR-14 Upstream TLS or connect failures: the client gets 502, and both sockets are closed cleanly with no leaked tasks.
@@ -228,7 +228,7 @@ with `bytes([92]) + b"u0040"` so no literal `@` appears in the body bytes.
    length (FR-2, FR-8, FR-9, FR-11).
 4. Given `ssn: block, email: redact`, when the same request is sent, then the client gets 403 with
    `Content-Type: application/json` and exactly this body:
-   `{"type":"error","error":{"type":"blocked_by_dlp","message":"Request blocked: contains sensitive data","data_types":["email","ssn"]}}`.
+   `{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`.
    `data_types` lists every type found, sorted. The mock receives nothing (FR-11).
 5. Given both types on log, when the same request is sent, then the mock receives the body byte for
    byte, and one log line has `"action":"log"` with `"types":{"email":1,"ssn":1}` (FR-11, NFR-8).
@@ -584,7 +584,7 @@ a correct `Content-Length` and `Connection: close` (A6):
 | Status | error.type | message | When |
 |---|---|---|---|
 | 400 | `invalid_request` | `Malformed request` | unparsable request line or headers, origin-form target, bad chunk, bad gzip, smuggling cases, repeated or comma-joined Content-Type (FR-21), JSON too deep, with an oversized integer or not re-encodable after redaction (row 15), declared JSON in a non-UTF-8 charset (row 17) |
-| 403 | `blocked_by_dlp` | `Request blocked: contains sensitive data` | a found type has policy `block` |
+| 403 | `blocked_by_dlp` | `Blocked by the DLP proxy: the request contains <types>. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), ...` (type names only) | a found type has policy `block` |
 | 413 | `request_too_large` | `Request body exceeds the inspection limit` | decoded body > `max_body_bytes` |
 | 415 | `unsupported_encoding` | `Content-Encoding cannot be inspected` | encoding not identity, gzip or deflate |
 | 431 | `request_header_too_large` | `Request headers too large` | head > 64 KiB |

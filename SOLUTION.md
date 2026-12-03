@@ -76,6 +76,13 @@ Prompt: `My email is jane.doe@example.com and my SSN is 123-45-6789`
 
 - With the sample config (`email: redact`, `ssn: block`), Claude Code shows API error 403
   `blocked_by_dlp` with `data_types: ["email","ssn"]`. Nothing was sent to Anthropic.
+
+  ![Claude Code request blocked by the proxy](docs/demo-block.png)
+
+  Claude Code adds "Please run /login" to any 403, because it reads a 403 as an auth problem.
+  The message after it comes from the proxy. A later prompt in the same conversation is blocked
+  too, even after `/login`: Claude Code resends the whole history, which still contains the first
+  prompt. Run `/clear` to continue.
 - With both types on `redact`, the model receives `[REDACTED_EMAIL]` and `[REDACTED_SSN]`, and the
   proxy logs one line such as:
   `{"event":"request","host":"api.anthropic.com","method":"POST","action":"redact","types":{"email":1,"ssn":1},"hints":{"email":["j***@example.com"],"ssn":["***-**-6789"]},"status":200,...}`
@@ -193,6 +200,10 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 - **Host matching is exact.** A new AI vendor subdomain is tunneled unscanned until it is added to
   `ai_hosts`. A client that ignores `HTTPS_PROXY`, or a host not on the list, bypasses inspection
   completely.
+- **A block sticks to the conversation.** Chat clients resend the full history, so one blocked
+  message blocks every later turn until the user clears the conversation. The 403 is also shown
+  as an auth error ("Please run /login"). In production I'd return a clearer, client-specific
+  message, or redact the old turn and block only the new one.
 - **Cert-pinned clients** fail the MITM handshake. There is no automatic fallback to a tunnel.
 - **Masked hints** reveal the first character of the local part (`a***@x.io`).
 - **Long head wait.** The 600 s wait for a response head does not notice a client that has already

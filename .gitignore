@@ -1,0 +1,29 @@
+# factory machine state and runtime data
+factory/
+data/
+
+# python
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# node
+node_modules/
+dist/
+.vite/
+coverage/
+
+# editors and local Claude Code settings
+.idea/
+.vscode/
+.claude/settings.local.json
+.claude/launch.json
+.claude/worktrees/
+
+# secrets and local databases
+.env
+*.db
+*.sqlite
+*.sqlite3

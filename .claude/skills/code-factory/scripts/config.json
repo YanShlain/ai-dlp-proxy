@@ -1,0 +1,220 @@
+{
+  "max_rounds": 3,
+  "plan_approval": true,
+  "state_dir": "factory/jobs",
+  "docs_dir": "docs",
+  "default_stack": "Python 3.12+ with FastAPI and pydantic, managed with uv; React + TypeScript built with Vite, tested with Vitest + Testing Library; SQLite for storage (a JSON file only with the user's permission); Docker + docker-compose for running everything together",
+  "kinds": {
+    "backend": {
+      "test_prefixes": [
+        "test_example_",
+        "test_edge_",
+        "test_api_",
+        "test_risk_",
+        "test_perf_"
+      ],
+      "spec_headings": [
+        "## Contract",
+        "## Constraints",
+        "## Acceptance Scenarios",
+        "## Performance SLA",
+        "## API Contract",
+        "## Data Model",
+        "## Invariants",
+        "## Security",
+        "## Failure Modes",
+        "## Scaling",
+        "## Deployment"
+      ],
+      "walkthrough_headings": [
+        "## Solution:",
+        "## Design decisions",
+        "## What fails first at scale",
+        "## Risks covered by tests",
+        "## How to present it",
+        "## Likely follow-up questions"
+      ],
+      "service_types": [
+        "python"
+      ]
+    },
+    "fullstack": {
+      "test_prefixes": [
+        "test_example_",
+        "test_edge_",
+        "test_api_",
+        "test_risk_",
+        "test_perf_"
+      ],
+      "spec_headings": [
+        "## Contract",
+        "## Constraints",
+        "## Acceptance Scenarios",
+        "## Performance SLA",
+        "## User Flows",
+        "## API Contract",
+        "## Data Model",
+        "## Invariants",
+        "## Security",
+        "## Failure Modes",
+        "## Scaling",
+        "## Deployment"
+      ],
+      "walkthrough_headings": [
+        "## Solution:",
+        "## Design decisions",
+        "## What fails first at scale",
+        "## Frontend review",
+        "## Risks covered by tests",
+        "## How to present it",
+        "## Likely follow-up questions"
+      ],
+      "service_types": [
+        "python",
+        "react"
+      ]
+    }
+  },
+  "service_types": {
+    "python": {
+      "agent": "cf-backend-builder",
+      "model_key": "backend"
+    },
+    "react": {
+      "agent": "cf-frontend-builder",
+      "model_key": "frontend"
+    }
+  },
+  "ignore_dirs": [
+    "node_modules",
+    ".venv",
+    "dist",
+    "build",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    "coverage",
+    ".vite",
+    "data",
+    ".git",
+    ".idea",
+    ".vscode",
+    ".claude",
+    "factory"
+  ],
+  "ignore_file_suffixes": [
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".db-journal",
+    ".db-wal",
+    ".db-shm",
+    ".log",
+    ".pyc"
+  ],
+  "forbidden_patterns": {
+    "python": [
+      "# type: ignore",
+      "# noqa",
+      "pytest.mark.skip",
+      "pytest.mark.xfail",
+      "pytest.skip(",
+      "pytest.xfail("
+    ],
+    "ts": [
+      "@ts-ignore",
+      "@ts-expect-error",
+      "@ts-nocheck",
+      "eslint-disable",
+      ".skip(",
+      ".only(",
+      "it.todo",
+      "test.todo"
+    ]
+  },
+  "ruff_select": "E,F,W,B,UP,SIM",
+  "ruff_line_length": 100,
+  "pytest_timeout_seconds": 120,
+  "step_timeout_seconds": 600,
+  "smoke_timeout_seconds": 20,
+  "fuzz_package": "schemathesis==4.34.4",
+  "fuzz_examples": 50,
+  "fuzz_request_timeout_seconds": 2,
+  "fuzz_timeout_seconds": 180,
+  "models": {
+    "intake": "sonnet",
+    "spec": {
+      "easy": "sonnet",
+      "medium": "opus",
+      "hard": "opus"
+    },
+    "tests": {
+      "easy": "sonnet",
+      "medium": "opus",
+      "hard": "opus"
+    },
+    "backend": {
+      "easy": "sonnet",
+      "medium": "sonnet",
+      "hard": "opus"
+    },
+    "frontend": {
+      "easy": "sonnet",
+      "medium": "sonnet",
+      "hard": "sonnet"
+    },
+    "review": {
+      "easy": "sonnet",
+      "medium": "opus",
+      "hard": "opus"
+    },
+    "report": "sonnet"
+  },
+  "storage": {
+    "default": "sqlite"
+  },
+  "workplan_headings": [
+    "## Tasks",
+    "## File ownership",
+    "## Interfaces",
+    "## Order",
+    "## Done criteria"
+  ],
+  "existing_markers": [
+    "pyproject.toml",
+    "package.json",
+    "setup.py",
+    "requirements.txt",
+    "go.mod",
+    "pom.xml",
+    "Cargo.toml",
+    "src",
+    "backend",
+    "frontend",
+    "app"
+  ],
+  "e2e_packages": [
+    "pytest-playwright==0.7.2",
+    "playwright==1.65.2"
+  ],
+  "review_headings": [
+    "## Independent check",
+    "## Builder claims",
+    "## Critical logic to audit"
+  ],
+  "test_budget_seconds": 120,
+  "root_doc_files": [
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
+  "reserved_folders": [
+    "docs",
+    "factory",
+    "e2e",
+    "data",
+    "tests",
+    "app"
+  ]
+}

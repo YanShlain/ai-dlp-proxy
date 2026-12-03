@@ -4,8 +4,8 @@
 
 One Python service, a CLI proxy, in the workspace root:
 
-- `src/dlp_proxy/`: `server.py` (listener, CONNECT, tunnel), `http1.py` (parse, forward, chunked), `mitm.py` (CA and leaf certs), `detectors.py`, `scan.py` (JSON and text bodies), `policy.py`, `config.py` (YAML plus pydantic), `logging.py`
-- `tests/`: `test_detectors.py`, `test_scan.py`, `test_policy.py`, `test_config.py`, `test_integration.py`, and a mock upstream helper
+- `app/` (existing): `server.py` (listener, CONNECT, tunnel), `http1.py` (parse, forward, chunked), `mitm.py` (CA and leaf certs), `detectors.py`, `scan.py` (JSON and text bodies), `policy.py`, `config.py` (YAML plus pydantic), `logs.py`, `main.py`
+- `tests/` (existing, locked) and `tests/builder/` for new tests
 - `config.yaml` sample (ai_hosts, policy per type, max body size, port, CA folder)
 - `README.md` (email trade-offs, Claude Code demo, what we would build next) and `docs/ssn.md` (what an SSN is, valid numbers, SSA link)
 
@@ -20,7 +20,12 @@ One Python service, a CLI proxy, in the workspace root:
 - Any exception in scan or policy: log the error without values and forward the original.
 - Storage: none; only the CA files persist.
 
-## Build order and tests
+## Change request v2 (feedback-2.md)
+
+- Part A, Content-Type bypass: user chose both. In `app/scan.py`, a body that starts with `{` or `[` is tried with `json.loads` whatever the header says, and on success gets the JSON scan; if parsing fails it stays text-scanned. In `app/http1.py`, a repeated Content-Type header gets 400 in the existing envelope. Tests added under `tests/builder/`; the 169 existing tests must still pass.
+- Part B, missing decisions: documents only. Record the three user decisions (400 on JSON re-encode or deep-nesting failure; parse and scan NaN/Infinity; `utf-8-sig` with 400 for other JSON charsets) in `design.md` (A7, Body handling) and in requirements.md Change log. No code change.
+
+## Build order and tests (original build, done)
 
 1. Config loading and validation (startup errors) with tests.
 2. Detectors with unit tests (plus-addressing, unicode, SSN neighbors such as a longer digit run, impossible SSNs).

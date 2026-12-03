@@ -129,3 +129,36 @@ Invariants 35-40 are covered by the tests above: 35 by scenario 4 and FM-9, 36 b
   the blank line. Both tests pass `connect=True` after their raw CONNECT. The MITM leaf test also
   asserts that the CONNECT 200 has no `Content-Length` header, so the builder must remove it from
   `_ESTABLISHED`. No other assertion changed.
+
+## Version 2 (feedback-2.md): `tests/test_content_type.py`
+
+14 new test cases (11 functions, one parametrized twice) for FR-20 and FR-21. No existing locked
+test was changed. The escaped `@` is `ESC = bytes([92]) + b"u0040"`.
+
+| Scenario / FM | Test(s) | Red phase on round 7 code |
+|---|---|---|
+| 41 JSON as text/plain, block 403 | `test_content_type::test_example_json_labelled_text_is_blocked` | red |
+| 42 JSON as text/plain, redact to valid JSON | `test_content_type::test_example_json_labelled_text_is_redacted_as_json` | red |
+| 43 JSON array, no Content-Type | `test_content_type::test_example_json_array_without_content_type_is_redacted` | red |
+| 44 sniff prefix (whitespace, UTF-8 BOM) | `test_content_type::test_edge_sniff_skips_whitespace_and_bom` (2 cases) | red |
+| 45 sniffed JSON, no findings, same object | `test_content_type::test_edge_sniffed_json_without_findings_is_the_same_object` | green (guard) |
+| 46 comma inside Content-Type parameters | `test_content_type::test_edge_comma_inside_content_type_parameters_is_forwarded` | green (guard) |
+| 47 GET with two Content-Type lines | `test_content_type::test_edge_get_with_two_content_types_gets_400` | red |
+| 48 looks like JSON, is text (`{not json`, `[1, 2`) | `test_content_type::test_edge_text_that_only_looks_like_json_is_text_scanned` | green (guard) |
+| 49 sniffed 100 000-deep JSON raises BadRequest (< 2 s) | `test_content_type::test_edge_sniffed_deep_json_is_rejected_not_text_scanned` | red |
+| 50 charset 400 for declared JSON only | `test_content_type::test_edge_charset_rejection_is_for_declared_json_only` | green (guard) |
+| FM-19 JSON mislabelled as text (text/plain, octet-stream, none: 403; redact: 200, CL 24) | `test_content_type::test_risk_fm19_json_labelled_text_is_json_scanned` | red |
+| FM-20 repeated / comma-joined / duplicate Content-Type (raw sockets, 400 + close, nothing upstream) | `test_content_type::test_risk_fm20_repeated_content_type_rejected` | red |
+| FM-21 `{not json` and `[draft]` text stay text-scanned, 200 | `test_content_type::test_risk_fm21_text_starting_with_brace_is_text_scanned` | green (guard) |
+| FR-20 | scenarios 41-45, 48-50, FM-19, FM-21 above | |
+| FR-21 | scenarios 46, 47, FM-20 above | |
+
+Invariant 51 is covered by 41-44 and FM-19; invariant 52 by 47 and FM-20.
+
+Red phase: `uv run python -B -m pytest tests/test_content_type.py -q -p no:cacheprovider` on the
+round 7 code gave 9 failed, 5 passed, the split workplan.md (Task: tests, step 2) expects. The
+green ones guard against an over-eager sniff or an over-wide Content-Type check.
+
+Perf: no new `test_perf_*`. Scenario 49 builds its 200 000-byte input outside the timed region and
+asserts `inspect_body` raises in under 2.0 s. The FR-7 perf test is unchanged (see Performance).
+Every FM-1..FM-21 has exactly one `test_risk_fm<N>_*` across `tests/`.

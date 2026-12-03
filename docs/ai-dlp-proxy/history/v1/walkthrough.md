@@ -1,0 +1,84 @@
+## Solution: Mini AI-Traffic DLP Proxy
+
+**Approach:** A single-process asyncio proxy with no web framework. Plain HTTP requests are inspected and forwarded. For `CONNECT` to a host in `ai_hosts`, the proxy answers 200, does a TLS handshake with a leaf certificate signed by its own local CA, and then runs the same request pipeline on the decrypted stream. Any other `CONNECT` host is a raw byte pipe. Each request body is read in full under a size limit and decoded (chunked, gzip, deflate). It is then scanned as JSON (keys and string values on the decoded string) or as text, and `decide()` picks block, redact or log. Redaction rebuilds the body and the upstream head is built from the final bytes, so Content-Length is always right. The key insight is "never forward anything unscanned": oversize, unknown encodings and JSON that cannot be fully redacted all fail closed (413, 415, 400). Only a crash inside the scan code fails open, as the brief asks.
+
+**Verification:** Round 7 gate: PASS. 169 tests passed in 19.14 s (`rounds/7/checks.md`). That is the 83 locked test functions (more cases through parametrize) plus builder tests in `tests/builder/`. Ruff, `mypy --strict`, the smoke boot and the contract fuzz all passed. Categories: detectors (boundaries, non-ASCII digits, backtracking FM-12), scan, policy, config (exit 2), shim, integration through the mock upstream (redact, block, log, MITM, tunnel, chunked, gzip, keep-alive, 100-continue, 20 parallel) and risk tests FM-1 to FM-18. The perf test is a responsiveness check only (a small request is answered under 1.0 s while a 5 MiB body is scanned; it ran in 2.76 s). There is no latency budget (user: out of scope). It took 7 rounds: round 4 is absent because it was the human note `feedback-1.md`. Rounds 1-6 asked for changes and round 7 is PASS. Package: not run (local deploy). The Claude Code run (FR-18) is the user's job: the scripts are prepared, and the factory did not run it.
+
+## Design decisions
+
+| Decision | What was chosen | Alternatives | Trade-off | When it breaks |
+|---|---|---|---|---|
+| Server | Raw `asyncio.start_server`, one task per connection (`app/server.py:75-81`) | aiohttp, mitmproxy, FastAPI | Full control of framing and the "nothing unscanned" rule, but we maintain an HTTP/1.1 parser (`app/http1.py`) | HTTP/2, WebSocket and pipelining are not supported: `Upgrade` gets 501 (`app/server.py:196`), ALPN is forced to `http/1.1` (`app/mitm.py:133`) |
+| MITM certificates | Local EC P-256 CA, one leaf key per process, one cert per host, cached as `SSLContext` (`app/mitm.py:93-100`, `:71`) | Per-request certs, a pre-generated cert list | Cache check and insert with no `await`, so one cert per host under concurrency (FM-13). Cert signing is synchronous (a few ms) | A hostile first-seen host list stalls the loop for a few ms each. Only `ai_hosts` get certs, so the set is small. Anyone holding `ca-key.pem` can intercept this machine (owner-only mode `app/mitm.py:60`; on Windows this only sets read-only) |
+| AI-host matching | Exact, lower-cased match against a frozenset (`app/server.py:59,298`) | Wildcards or suffix match | Simple and predictable | A new subdomain of an AI vendor is tunneled unscanned until it is added to the config |
+| Body reading | Read fully, decode, count the decoded bytes, reject over `max_body_bytes` (default 10 MiB) (`app/http1.py:174-190`) | Streaming scan, partial redaction | The whole body is in memory, but nothing is forwarded unscanned and a redaction is never split across a chunk | 100 hostile 10 MiB bodies need over 1 GB (design.md Scaling). A legitimate prompt over 10 MiB gets 413 |
+| Size checks | Declared Content-Length before the body and before `100 Continue` (`:174-177`). Chunk sum at each chunk header (`:207`). `zlib.decompressobj.decompress(raw, limit+1)` (`:226-237`) | Check after reading everything | A gzip bomb never expands past limit+1 bytes | gzip inflation up to 10 MiB runs on the event loop (review nit). A 10 MiB inflate is a few tens of ms |
+| Smuggling defence | 400 for CL+TE, a TE other than exactly `chunked`, differing CLs (`app/http1.py:161-167`) | Pick one header | Reject is the safe choice for a security gate | A client that sends both headers legitimately is refused |
+| Scan | Two regexes with ASCII classes and anchoring lookbehinds (`app/detectors.py:17-24`) | `\w`-based patterns, a validating email parser | Linear time (FM-12: 2 MB pathological inputs under 2 s). Misses quoted local parts, IP-literal and non-ASCII addresses. Over-matches `a..b@x.io` | Obfuscated values (`jane at example dot com`), spaces in SSNs (`123 45 6789`) and 9-digit SSNs without dashes are not found, so they leak |
+| SSN validity | Regex rejects area 000/666/9xx, group 00, serial 0000 (`app/detectors.py:22-24`) | Format only | Fewer false positives. It cannot know if a number was ever issued (`docs/ssn.md`) | A real SSN in an unusual format passes |
+| Event loop | Bodies of 65,536 bytes or more go to `asyncio.to_thread` (`app/server.py:223-228`) | Process pool, inline | Threads are cheap, but `re` holds the GIL, so scans slow the loop without freezing it | Many large bodies at once compete for the GIL. Use a `ProcessPoolExecutor` |
+| JSON vs text | JSON only when the declared media type is `application/json` or `+json` (`app/scan.py:79-81`). Parsed with `object_pairs_hook` so repeated keys are all scanned (`:63-72,95`) | Sniff the body | Matches the spec. Only `JSONDecodeError` and `UnicodeDecodeError` fall back to text (`:118-125`) because every wider fallback let `@`-escaped values through in rounds 2-6 | A hostile client can label JSON as `text/plain`, or send two Content-Type headers, so an escaped email passes. The review reproduced this. Fix: try `json.loads` on any body that starts with `{` or `[`, or reject repeated Content-Type |
+| Redaction output | Re-serialize only when something changed, compact and `ensure_ascii=False` (`app/scan.py:98-107`) | Always re-serialize | Unchanged bodies stay byte for byte (invariant 39). Number spelling may change (`1.0E2` becomes `100.0`) | NaN, `1e999` or a lone surrogate cannot be re-encoded: 400 (`app/scan.py:103-106`) |
+| Policy | `decide()` over the found types, block beats redact beats log (`app/policy.py`). Block is checked before any upstream connect (`app/server.py:243-247`) | Per-match decisions | Whole-request block, and zero bytes upstream | None for correctness |
+| Fail open vs closed | `except ProxyError: raise` comes before `except Exception` (`app/server.py:232-237`) | One broad `except` | A crash in scan code forwards the original and logs only the class name. A 400 or 413 is never turned into a forward | If the scanner crashes on every request, everything is forwarded unscanned. That is the brief's rule; a production deployment would alert on `inspection_error` |
+| Status codes and caching | Error envelope built from constants (`app/http1.py:75-89`), `Connection: close` on every proxy error (A6). The CONNECT 200 has no Content-Length (`app/server.py:19-20`). No cache headers | Reuse upstream bodies | No value can leak through an error | n/a |
+| Upstream | One new connection per request, TLS verified with `ssl.create_default_context()` or an injected verifying context (`app/server.py:55-58,254-260`). Response relayed as it arrives (`app/http1.py:276-298`) | Pooling, buffering | SSE streams reach the client live (FM-17). Each request pays a TCP and TLS handshake | At high request rates the handshake dominates. Add a per-host pool |
+| Config | YAML `safe_load` plus pydantic with `extra="forbid"`, every type required, exit 2 with `config error:` (`app/main.py:34-44`) | Defaults for missing types | The proxy never runs without a full policy | n/a |
+| Logging | One JSON line per request with host, action, counts, at most 3 masked hints (`app/scan.py:22-26,43-44`, `app/logs.py`) | Log the value hash | No value is ever stored | A masked hint of a short local part (`a***@x.io`) reveals the first character |
+| Storage | None. Only `ca.pem` and `ca-key.pem` on disk | A database | No state to lose | One process only: the cert cache is in memory |
+
+## What fails first at scale
+
+Agreed load: 100 concurrent connections on one process (NFR-3). It was not load-tested, so these are derived from the design.
+
+1. **Memory.** Each request buffers up to 10 MiB decoded, and a JSON parse costs several times that. 100 hostile maximum-size requests could need over 1 GB (design.md Scaling). Fix: a global in-flight-bytes budget (a byte semaphore) that answers 503, and a lower `max_body_bytes`. Typical prompts are far smaller than the limit.
+2. **CPU and the GIL.** `re` holds the GIL, so offloaded scans (bodies of 64 KiB or more) compete with the event loop thread. The loop stays responsive (the FR-7 test shows a small request answered in under 1 s) but every request slows down. Fix: `ProcessPoolExecutor` for large bodies, or several processes with `SO_REUSEPORT`. The proxy is stateless apart from the cert cache, and the CA files are shared read-only.
+3. **Upstream latency from handshakes.** There is one new TCP and TLS handshake per request (A4). At the agreed load this adds latency but does not stop the proxy. Fix: a per-host upstream connection pool, with HTTP keep-alive and an idle limit.
+
+After those: the 60 s idle timeout on 100 slow clients is not a problem. A slowloris above 100 connections would need a connection cap, which is not built.
+
+## Risks covered by tests
+
+| FM | Failure mode | Test | Enforced in code |
+|---|---|---|---|
+| FM-1 | Inspection crash must fail open and not log values | `test_risks::test_risk_fm1_inspection_crash_fails_open` | `app/server.py:234-237`, `app/logs.py` (class name only) |
+| FM-2 | Declared length over the limit | `test_risk_fm2_declared_length_over_limit_rejected_before_body` | `app/http1.py:174-177` |
+| FM-3 | Chunked body grows past the limit | `test_risk_fm3_chunked_body_grows_past_limit` | `app/http1.py:207-208` |
+| FM-4 | Gzip bomb | `test_risk_fm4_gzip_bomb_gets_413` | `app/http1.py:228-234` |
+| FM-5 | Upstream unreachable | `test_risk_fm5_upstream_unreachable_gets_502` | `app/server.py:267-271,282-284` |
+| FM-6 | Upstream TLS handshake fails | `test_risk_fm6_upstream_tls_failure_gets_502` | `app/server.py:55-58,267-271` |
+| FM-7 | Client does not trust the proxy CA | `test_risk_fm7_client_distrusts_proxy_ca` | `app/server.py:306-308,127-130` |
+| FM-8 | Values in logs | `test_risk_fm8_no_sensitive_values_in_logs` | `app/scan.py:22-26`, `app/logs.py` |
+| FM-9 | Block response leaks values | `test_risk_fm9_block_response_has_no_values` | `app/http1.py:75-89`, `app/server.py:245` |
+| FM-10 | Request smuggling | `test_risk_fm10_conflicting_framing_rejected` | `app/http1.py:161-167` |
+| FM-11 | Oversized head | `test_risk_fm11_oversized_head_gets_431` | `app/server.py:79`, `app/http1.py:128-129` |
+| FM-12 | Regex backtracking | `test_detectors::test_risk_fm12_detector_backtracking` | `app/detectors.py:17-24` |
+| FM-13 | Concurrent first use of a leaf cert | `test_risk_fm13_concurrent_first_use_of_leaf_cert` | `app/mitm.py:93-100` |
+| FM-14 | Shutdown with requests in flight | `test_risk_fm14_graceful_shutdown_with_requests_in_flight` | `app/server.py:99-115` |
+| FM-15 | Stale Content-Length | `test_risk_fm15_content_length_updated_after_redaction` | `app/http1.py:240-252` |
+| FM-16 | Unsupported Content-Encoding | `test_risk_fm16_unsupported_content_encoding_gets_415` | `app/http1.py:171-173` |
+| FM-17 | Streaming response buffered | `test_risk_fm17_streaming_response_not_buffered` | `app/http1.py:276-298,322-337` |
+| FM-18 | Escaped value bypasses the detector | `test_risk_fm18_escaped_values_are_detected` | `app/scan.py:92-107` |
+
+Also covered by builder tests in `tests/builder/`: CA key mismatch, JSON that cannot be re-encoded, deep nesting, NaN, BOM, non-UTF-8 charset, a huge integer, repeated keys and Ctrl+C. Not covered: the CA key file mode 0600.
+
+## How to present it
+
+**Questions that mattered:** What to do with a body over the scan limit (answer: never forward unscanned, 413, 10 MB default). Whether impossible SSNs should be rejected (yes, with a doc and the SSA link). Request bodies only, or URL, headers and responses too (bodies only). Whether JSON keys are scanned (yes). What a missing policy entry means (the proxy does not start). The shape of the 403 (an Anthropic-style envelope with `data_types`).
+
+**Approach and insight:** Say it in this order. (1) Where it sits: a CONNECT to an AI host is terminated with our CA, everything else is a blind tunnel. (2) The invariant: the proxy only forwards bytes that it fully decoded, within the limit, and scanned. (3) Block is decided before any upstream socket exists. (4) Content-Length is computed from the final bytes in one function. (5) Only a scan crash fails open.
+
+**Walk-through example:** Claude Code sends `CONNECT api.anthropic.com:443`. The host is in `ai_hosts`, so the proxy replies 200 and starts TLS with a cached leaf cert (`app/server.py:298-309`). Claude Code trusts it through `NODE_EXTRA_CA_CERTS`, so verification stays on. The request `POST /v1/messages` carries `{"messages":[{"content":"mail jane@example.com ssn 123-45-6789"}]}`. With `email: redact, ssn: block`, the scan finds one of each, `decide()` returns block, and the client gets 403 `{"type":"error","error":{"type":"blocked_by_dlp",...,"data_types":["email","ssn"]}}`. No upstream connection was opened. With both on redact, the body becomes `mail [REDACTED_EMAIL] ssn [REDACTED_SSN]`, Content-Length is recomputed, and the log line says `"action":"redact"` with the hint `j***@example.com`.
+
+**Edge cases to call out:** `limit` bytes pass and `limit+1` gets 413. gzip bomb, chunked and declared-length cases. Escaped `@` inside JSON (decoded before the scan). JSON key collisions (the later key wins). Overlapping matches (`123-45-6789@example.com`). Invalid UTF-8 bytes are preserved. Hop-by-hop headers. `Upgrade` gets 501. Fail open on a crash, fail closed on size and encoding. Unchanged bodies are forwarded byte for byte.
+
+**Left out, and how to build it:** HTTP/2 and WebSocket (needs an h2 server on the MITM side and frame-level scanning). Response, URL and header scanning (run the same `inspect_body` on those parts). More PII types and Luhn checks for card numbers (add entries to `DETECTORS`, the policy and the config). Metrics and a health endpoint (a second listener). Other encodings such as `br` and `zstd` (add decoders with the same `limit + 1` bound). Docker (needs the proxy on the same host as Claude Code, so it was skipped). Streaming scan of huge bodies (an overlap window across chunks). Proxy authentication. These are marked "proposed: ask the interviewer" in plan.md.
+
+## Likely follow-up questions
+
+1. **Why not stream the scan instead of buffering?** Redaction changes the length, so Content-Length must be known before the head is sent. A match can also span a chunk boundary, and "nothing unscanned leaves" is easiest to prove when the full body is checked first. The cost is memory (up to 10 MiB per request). A streaming version needs an overlap window across chunks and chunked re-sending.
+2. **Why fail open on a crash but fail closed on size?** The brief asks for fail open on an inspection crash (an availability choice for a developer tool). Size and encoding are inputs the proxy cannot inspect at all, so forwarding them would be a known bypass. A `ProxyError` therefore re-raises before the broad `except` (`app/server.py:232-234`).
+3. **How could someone bypass it?** Labelling a JSON body `text/plain` leaves `@`-escaped values unscanned (reproduced in review). Also split or obfuscated values, non-dashed SSNs, other encodings in non-AI hosts, and traffic from clients that ignore `HTTPS_PROXY`. Fix for the first: try `json.loads` on any body that starts with `{` or `[`.
+4. **How do you keep values out of the logs?** All logging goes through `app/logs.py`, which accepts host, action, counts, masked hints and exception class names. Never `str(exc)` or `exc_info`, since an exception message can contain a value (FM-1 and FM-8 prove it with `boom jane@example.com`).
+5. **What about the CA key?** It is the most sensitive asset. It is created with `O_EXCL` and mode 0600 (`app/mitm.py:60`), it lives in gitignored `data/`, and it is only trusted by the process that sets `NODE_EXTRA_CA_CERTS`. On Windows the mode is not enforced. A production agent would keep it in the OS key store and use a name-constrained CA.
+6. **Why no TLS verification of the proxy by the client being disabled?** The client trusts our CA through `NODE_EXTRA_CA_CERTS`, and the proxy verifies the real upstream with the system trust store. The leaf cert has SAN, serverAuth EKU and AKI, so it passes strict X.509 checks in Node and OpenSSL 3.

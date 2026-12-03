@@ -165,6 +165,11 @@ async def read_body(
         raise BadRequest
     if len(cl) > 1 or (cl and not _DIGITS.fullmatch(next(iter(cl)))):
         raise BadRequest
+    # FR-21 check (FM-20): one Content-Type at most, with no comma in its media type, so the
+    # proxy and the upstream cannot disagree on the body type.
+    content_types = req.values("content-type")
+    if len(content_types) > 1 or (content_types and "," in content_types[0].split(";", 1)[0]):
+        raise BadRequest
     chunked = bool(te)
     length = int(next(iter(cl))) if cl else 0
 

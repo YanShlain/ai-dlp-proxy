@@ -6,8 +6,13 @@ Purpose: a local HTTP/HTTPS proxy that intercepts traffic to AI services and red
 logs email addresses and US SSNs in request bodies before they leave the machine.
 Design: `docs/ai-dlp-proxy/design.md`. Work plan: `docs/ai-dlp-proxy/workplan.md`.
 Walkthrough (decisions, scale limits, follow-up answers): `docs/ai-dlp-proxy/walkthrough.md`.
-Status: round 7 gate PASS, review PASS, 169 tests. Known non-blocking gap: JSON labelled
-`text/plain` is text-scanned, so an `@`-escaped email passes (see walkthrough).
+Status: version 2 (change request `docs/ai-dlp-proxy/feedback-2.md`) round 1: gate PASS, review
+PASS, 183 tests (169 from version 1 plus 14 in `tests/test_content_type.py`). It closed the gap
+where JSON labelled `text/plain` was text-scanned: a body that starts with `{`/`[` and parses is
+JSON-scanned (FR-20, `app/scan.py`), and a repeated or comma-joined Content-Type gets 400
+(FR-21, `app/http1.py`). Known residual: JSON with trailing garbage, a top-level JSON string, or
+UTF-16 JSON labelled as text is text-scanned, so an escaped `@` passes (see walkthrough).
+Version 1 documents are in `docs/ai-dlp-proxy/history/v1/`.
 
 ### Stack
 
@@ -43,8 +48,10 @@ docs/       ssn.md, ai-dlp-proxy/ (factory documents)
 - Invariants are enforced in one place, as design.md "Invariants" lists: header building sets
   Content-Length from the final body, the cert cache does check-and-insert with no await, and
   upstream TLS is always verified.
-- Validate everything on the server: head size, body framing, decoded size limit, encodings, and
-  config via pydantic.
+- Validate everything on the server: head size, body framing, one Content-Type, decoded size
+  limit, encodings, and config via pydantic.
+- Never fall back to a text scan for JSON that could not be inspected (too deep, not
+  re-encodable, non-UTF-8 declared charset): it gets 400 (design.md A7, A12).
 - Never log or return a sensitive value. Log only type, count, host, masked hint and exception
   class name.
 - The tests in `tests/` (outside `tests/builder/`) are the acceptance criteria. Do not weaken,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 
 from app.detectors import DETECTORS, Match
@@ -10,6 +11,8 @@ from app.http1 import BadRequest
 
 TOKENS = {"email": "[REDACTED_EMAIL]", "ssn": "[REDACTED_SSN]"}
 MAX_HINTS = 3
+# Sniffed JSON (A12): optional UTF-8 BOM, JSON whitespace, then { or [.
+_JSON_SNIFF = re.compile(rb"\A(?:\xef\xbb\xbf)?[ \t\r\n]*[\[{]")
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,7 @@ def _inspect_json(body: bytes, redact_types: frozenset[str]) -> ScanOutcome:
         encoded = out.encode("utf-8")
     except ValueError:
         # NaN, 1e999 or a lone \ud800: the redaction cannot be applied, so fail closed
-        # (A7 deviation).
+        # (A7 row 15).
         raise BadRequest() from None
     return ScanOutcome(encoded, scanner.counts, scanner.hints)
 
@@ -110,10 +113,16 @@ def _inspect_json(body: bytes, redact_types: frozenset[str]) -> ScanOutcome:
 def inspect_body(
     body: bytes, content_type: str | None, redact_types: frozenset[str]
 ) -> ScanOutcome:
-    """Raises BadRequest for JSON that was parsed but cannot be fully inspected and redacted."""
-    if _is_json(content_type):
-        if not _charset_is_utf8(content_type):
-            # UTF-16 or another charset cannot be decoded and scanned here: fail closed.
+    """Scan as JSON when declared or sniffed (FR-20, A12), else as text.
+
+    Raises BadRequest for JSON that was parsed but cannot be fully inspected and redacted
+    (A7 rows 15-17).
+    """
+    declared = _is_json(content_type)
+    # FR-20: the Content-Type is not trusted; a body that looks like JSON is parsed as JSON.
+    if declared or _JSON_SNIFF.match(body):
+        if declared and not _charset_is_utf8(content_type):
+            # UTF-16 or another charset cannot be decoded and scanned here: fail closed (row 17).
             raise BadRequest()
         try:
             return _inspect_json(body, redact_types)
@@ -121,7 +130,7 @@ def inspect_body(
             pass  # not JSON or not UTF-8 (nothing was decoded): scan as text
         except (RecursionError, ValueError):
             # Too deep, or a valid number json.loads refuses (over 4300 digits): its \u escapes
-            # cannot be scanned, so fail closed (A7 deviation).
+            # cannot be scanned, so fail closed (A7 row 15).
             raise BadRequest() from None
     scanner = _Scanner(redact_types)
     new = scanner.text(body.decode("utf-8", "surrogateescape"))

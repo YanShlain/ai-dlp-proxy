@@ -9,7 +9,7 @@ A local HTTP/HTTPS proxy that sits between a client (for example Claude Code) an
 - Listens on `127.0.0.1:3636`. Plain HTTP requests are inspected and forwarded.
 - For `CONNECT` to a host in `ai_hosts` (default `api.anthropic.com`, `api.openai.com`) it does a TLS man-in-the-middle with its own local CA and inspects each request. Other hosts are tunneled untouched.
 - Each type (`email`, `ssn`) has an action in `config.yaml`: `redact` (replace with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forward), `block` (403 with the data types found, never the values) or `log`. Block beats redact, and redact beats log.
-- JSON bodies are scanned on keys and string values and stay valid JSON. Other bodies are scanned as UTF-8 text. Content-Length is fixed after a change, and chunked and gzip/deflate bodies are decoded first.
+- JSON bodies are scanned on keys and string values and stay valid JSON. A body is treated as JSON when it is declared `application/json` (or `+json`) or when it starts with `{` or `[` and parses, whatever the `Content-Type` says. Other bodies are scanned as UTF-8 text. JSON that cannot be fully inspected (too deep, not re-encodable, declared in a non-UTF-8 charset) gets 400. A request with a repeated or comma-joined `Content-Type` also gets 400. Content-Length is fixed after a change, and chunked and gzip/deflate bodies are decoded first.
 - A body over `max_body_bytes` (default 10 MiB) gets 413 and is never forwarded. Unknown `Content-Encoding` gets 415.
 - Logs hold only type, count, host and a masked hint such as `j***@example.com`. If the scan code crashes, the original request is forwarded and the error class is logged (fail open).
 
@@ -46,14 +46,14 @@ curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
 ### Tests
 
 ```
-uv run pytest -q                 # 169 tests, about 20 s
+uv run pytest -q                 # 183 tests, about 19 s
 uv run ruff check .
 uv run mypy --strict app tests
 ```
 
 ### Architecture
 
-Nine flat modules in `app/`: `config.py` (YAML plus pydantic), `detectors.py` (email and SSN regexes), `scan.py` (JSON or text, redact, masked hints), `policy.py` (`decide`), `http1.py` (parsing, bounded body reading, response relay), `mitm.py` (CA and per-host leaf certs), `server.py` (listener, CONNECT, pipeline, shutdown), `logs.py`, `main.py` (CLI and a small ASGI shim used by the quality gate). Storage is none: only `data/ca/ca.pem` and `ca-key.pem` are written. Bodies of 64 KiB or more are scanned in a worker thread so the event loop stays free.
+Nine flat modules in `app/`: `config.py` (YAML plus pydantic), `detectors.py` (email and SSN regexes), `scan.py` (JSON, declared or sniffed, or text; redact; masked hints), `policy.py` (`decide`), `http1.py` (parsing, bounded body reading, response relay), `mitm.py` (CA and per-host leaf certs), `server.py` (listener, CONNECT, pipeline, shutdown), `logs.py`, `main.py` (CLI and a small ASGI shim used by the quality gate). Storage is none: only `data/ca/ca.pem` and `ca-key.pem` are written. Bodies of 64 KiB or more are scanned in a worker thread so the event loop stays free.
 
 Email trade-offs: the pattern catches normal addresses, including plus-addressing and subdomains. It misses quoted local parts, IP-literal domains and non-ASCII addresses, and accepts some RFC-invalid forms such as `a..b@x.io`. Over-matching costs a redaction, under-matching costs a leak. SSN rules are in `docs/ssn.md`.
 

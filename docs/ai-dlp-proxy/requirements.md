@@ -31,6 +31,10 @@ See `brief.md` in this folder (verbatim, never edited).
 | 12 | Latency target (old N4) | Out of scope at this stage. | user |
 | 13 | Large-body performance (old N5) | No performance tests at this stage. | user |
 | 14 | Other non-functional rows (concurrency, availability, security, observability, timeouts) | Not commented on; defaults below stand. | default (not asked) |
+| 15 | JSON re-encode or deep-nesting fallback (round 2): reject with 400, or keep the JSON scan's counts? | Reject with 400. Already implemented. | user |
+| 16 | JSON body with bare NaN/Infinity (round 3): parse and scan, or always reject with 400? | Parse and scan. Already implemented (feedback-1.md). | user |
+| 17 | BOM/charset (round 6): decode JSON with `utf-8-sig` so a BOM body gets the full JSON scan; JSON in UTF-16 or another charset gets 400? | Yes, include it. Already implemented. | user |
+| 18 | Content-Type hardening (change request v2): (a) try JSON parsing whenever the body starts with `{` or `[`, (b) reject a repeated Content-Type header with 400, or (c) both? | (c) both ("c (both)", answers-1.md) | user |
 
 ## Requirements
 
@@ -43,7 +47,7 @@ See `brief.md` in this folder (verbatim, never edited).
 - FR-5 Email detector: a function returning a list of (type, start, end, value). A practical pattern; the trade-offs are written in the README.
 - FR-6 SSN detector: same return shape, format AAA-GG-SSSS. Impossible numbers are not matched: area 000, 666 or 900-999; group 00; serial 0000. Test: `123-45-6789` is found; `000-12-3456`, `666-12-3456`, `900-12-3456`, `123-00-6789`, `123-45-0000` are not.
 - FR-7 Scanning multi-MB bodies must not block the event loop: bodies above a size threshold are scanned in a worker thread or process. Test: while a 5 MB body is being scanned, a concurrent small request still gets a response (a responsiveness check, not a timing benchmark).
-- FR-8 JSON bodies: scan string values and object keys (on the decoded string), replace inside them, and re-serialize so the result is valid JSON. If redaction makes two keys in one object equal, the later one wins (documented in the README). Non-JSON bodies are scanned as UTF-8 text.
+- FR-8 JSON bodies: scan string values and object keys (on the decoded string), replace inside them, and re-serialize so the result is valid JSON. If redaction makes two keys in one object equal, the later one wins (documented in the README). Non-JSON bodies are scanned as UTF-8 text. Decisions already implemented: JSON that cannot be re-encoded or is nested too deeply gets 400 (row 15); bare NaN/Infinity is parsed and scanned (row 16); JSON is decoded as `utf-8-sig`, and JSON declared in UTF-16 or another charset gets 400 (row 17).
 - FR-9 After a change, Content-Length is correct. Chunked request bodies are decoded, scanned and forwarded correctly (re-sent with a correct Content-Length).
 - FR-10 The YAML policy file maps each type (`email`, `ssn`) to `redact`, `block` or `log`. Every type must be listed. A missing file, an unreadable or invalid file, a missing type, an unknown type or an unknown action is a startup error (non-zero exit, clear message). Across the types found in one request, block beats redact, and redact beats log.
 - FR-11 `redact` replaces each match with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forwards. `block` returns 403 with an Anthropic-style error envelope listing the data types found, never the values; nothing goes upstream. `log` forwards unchanged and logs. Proposed body: `{"type":"error","error":{"type":"blocked_by_dlp","message":"Request blocked: contains sensitive data","data_types":["email","ssn"]}}`.
@@ -55,6 +59,8 @@ See `brief.md` in this folder (verbatim, never edited).
 - FR-17 Tests: pytest unit tests for both detectors, plus one integration test through the proxy to a local mock server (redact and block paths).
 - FR-18 Claude Code demo: README steps and a helper command using `HTTPS_PROXY=http://127.0.0.1:3636` and `NODE_EXTRA_CA_CERTS=<ca.pem>`, with TLS verification left on. The user runs it and shows the result.
 - FR-19 Dedicated document `docs/ssn.md`: what a US Social Security Number is, the AAA-GG-SSSS structure, which numbers are valid or invalid and why, and a link to the official source (Social Security Administration, SSN randomization: https://www.ssa.gov/employer/randomization.html). It also states that the detector checks the format and these rules only, and cannot know whether a number was ever issued.
+- FR-20 (change v2) Content sniffing: whatever the Content-Type says, a body whose first non-whitespace byte is `{` or `[` is tried with `json.loads`. If it parses, it gets the full JSON scan (keys and decoded values). If it does not parse, it stays text-scanned and is not rejected. Test: a body `{"a":"x@example.com"}` labelled `text/plain` is blocked under `email: block` and redacted under `email: redact` (valid JSON out); `{not json, a@b.com` labelled `text/plain` is text-scanned and gets no 400.
+- FR-21 (change v2) A request with more than one `Content-Type` header (or a comma-joined list such as `application/json, text/plain`) gets 400 in the existing error envelope and is never forwarded. Test: two Content-Type headers on a request to a mock upstream give 400 and nothing reaches upstream.
 
 ### Non-functional
 
@@ -82,9 +88,23 @@ See `brief.md` in this folder (verbatim, never edited).
 - A mock upstream (HTTP and HTTPS) is a test helper only.
 - Stack, storage, how it runs and the timeouts (old N1-N3, N6-N10) were not commented on and are taken as defaults.
 
+- Change v2 (default, not asked): "starts with `{` or `[`" ignores leading ASCII whitespace and a UTF-8 BOM. Stack, storage and run mode are unchanged. No new performance target: the sniff is O(1) plus one extra `json.loads` on bodies already under the size limit.
+
 ## Change log
 
-(none)
+### 2026-12-03: change request feedback-2.md (version 2)
+
+Request: send the Content-Type fix and the missing decisions through the factory as a change request.
+
+- Part A (Content-Type fix): user chose (c) both (row 18). Adds FR-20 and FR-21.
+- Part B (missing decisions): Clarifications rows 15-17 record the three user decisions. They are already implemented (round 7 gate PASS), so Part B changes documents only: this log and design.md (A7, Body handling). Note: design.md is no longer in the job folder (it is under `history/v1/design.md`); the build stage must write the three decisions into the new design.md.
+
+### Change impact
+
+- Architecture parts touched: Part A touches body-type detection in `app/scan.py` and/or request-header handling in `app/http1.py` and `app/server.py`, depending on the answer. Part B touches `docs/ai-dlp-proxy/design.md` only.
+- Assumptions that no longer hold: "Non-JSON bodies are scanned as UTF-8 text" (FR-8) holds only for bodies that do not parse as JSON. The Known non-blocking gap in AGENTS.md (JSON labelled `text/plain`) closes under (a) or (c).
+- Invariants that change: a body that parses as JSON is always scanned as JSON (under (a) or (c)); at most one Content-Type header per request (under (b) or (c)).
+- Tests that must change or be added: new tests for a JSON body labelled `text/plain` with an `@`-escaped email (block and redact), a JSON body with two Content-Type headers (400, under (b) or (c)), and a plain-text body that merely starts with `{` and is not valid JSON (still text-scanned, no 400). Existing locked tests that expect `text/plain` JSON to be text-scanned, if any, must be re-locked after approval. All 169 existing tests must still pass.
 
 ## Notes
 

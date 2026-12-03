@@ -117,3 +117,27 @@ def proxied_client(
     return httpx.AsyncClient(
         proxy=proxy_url(server), verify=verify, trust_env=False, timeout=timeout
     )
+
+
+# Marker per test, by file, so a group runs on its own (`pytest -m acceptance`). Kept here so the
+# locked test files stay untouched.
+_MARKER_BY_FILE = {
+    "test_integration.py": "acceptance",
+    "test_risks.py": "security",
+    "test_timeouts_and_headers.py": "protocol",
+    "test_content_type.py": "unit",
+    "test_detectors.py": "unit",
+    "test_scan.py": "unit",
+    "test_policy.py": "unit",
+    "test_config.py": "unit",
+    "test_shim.py": "unit",
+    "test_perf.py": "perf",
+}
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    for item in items:
+        path = Path(str(item.fspath))
+        marker = "builder" if path.parent.name == "builder" else _MARKER_BY_FILE.get(path.name)
+        if marker:
+            item.add_marker(getattr(pytest.mark, marker))

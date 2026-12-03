@@ -32,6 +32,7 @@ curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
 
 ```
 uv run pytest -q                 # 214 tests, about 40 s
+uv run pytest -m acceptance      # the 25 end-to-end tests that prove the brief
 uv run ruff check .
 uv run mypy --strict app tests
 ```

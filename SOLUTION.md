@@ -283,6 +283,19 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 
 `uv run pytest -q` runs 214 tests:
 
+The tests are grouped with pytest markers, so one group runs on its own:
+
+| Marker | Tests | What it is |
+|---|---|---|
+| `acceptance` | 25 | End to end through the proxy: the brief's examples and edge cases. **These prove the brief.** Run `uv run pytest -m acceptance` |
+| `security` | 18 | One test per failure mode (FM-n): fail open, gzip bomb, smuggling, no values in logs, shutdown |
+| `protocol` | 18 | Tunnel idle rule, kept headers, response timeout |
+| `unit` | 125 | Detectors, scanner, policy, config and Content-Type sniffing in isolation |
+| `perf` | 1 | The event loop stays responsive during a 5 MiB scan |
+| `builder` | 27 | Extra tests added during implementation |
+
+The markers are set by file in `tests/conftest.py`, so the locked test files are untouched.
+
 | File | What it covers |
 |---|---|
 | `test_detectors.py` | Detector unit tests, the brief's tricky cases, invalid SSNs, regex backtracking |

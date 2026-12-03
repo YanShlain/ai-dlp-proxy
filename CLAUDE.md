@@ -11,6 +11,7 @@
 - The user is in an interview, often sharing the screen: keep answers short and plain, and say
   what you are about to do before long-running steps.
 - Job documents for the DLP proxy are in `docs/ai-dlp-proxy/` (design, walkthrough, progress).
-  This is version 2 (change request `feedback-2.md`: Content-Type sniffing and repeated
-  Content-Type check); version 1 documents are in `docs/ai-dlp-proxy/history/v1/`.
+  This is version 3 (change request `feedback-3.md`: tunnel idle rule, Host and Content-Type kept,
+  separate upstream response timeout); version 1 and 2 documents are in
+  `docs/ai-dlp-proxy/history/v1/` and `history/v2/`.
 - Never commit secrets. Don't push or open pull requests unless the user asks.

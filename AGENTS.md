@@ -6,13 +6,19 @@ Purpose: a local HTTP/HTTPS proxy that intercepts traffic to AI services and red
 logs email addresses and US SSNs in request bodies before they leave the machine.
 Design: `docs/ai-dlp-proxy/design.md`. Work plan: `docs/ai-dlp-proxy/workplan.md`.
 Walkthrough (decisions, scale limits, follow-up answers): `docs/ai-dlp-proxy/walkthrough.md`.
-Status: version 2 (change request `docs/ai-dlp-proxy/feedback-2.md`) round 1: gate PASS, review
-PASS, 183 tests (169 from version 1 plus 14 in `tests/test_content_type.py`). It closed the gap
-where JSON labelled `text/plain` was text-scanned: a body that starts with `{`/`[` and parses is
-JSON-scanned (FR-20, `app/scan.py`), and a repeated or comma-joined Content-Type gets 400
-(FR-21, `app/http1.py`). Known residual: JSON with trailing garbage, a top-level JSON string, or
-UTF-16 JSON labelled as text is text-scanned, so an escaped `@` passes (see walkthrough).
-Version 1 documents are in `docs/ai-dlp-proxy/history/v1/`.
+Status: version 3 (change request `docs/ai-dlp-proxy/feedback-3.md`) round 1: gate PASS, review
+PASS, 206 tests (183 from versions 1 and 2 plus `tests/test_timeouts_and_headers.py`, FM-22..FM-27).
+It records three changes made by hand: a raw tunnel closes only when both directions are idle
+(FR-22, `app/server.py`), `Connection` cannot remove Host or Content-Type upstream (FR-23,
+`app/http1.py`), and the config key `upstream_response_timeout_seconds` (default 600, above 0)
+bounds only the wait for the upstream response head (FR-24, `app/config.py`, `config.yaml`).
+`pyproject.toml` has a config-level `per-file-ignores` `"app/server.py" = ["BLE001"]` for two
+deliberate blind catches. Keep it: `uv run ruff check .` needs it (no inline `# noqa`).
+Version 2 (FR-20, FR-21) made a body that starts with `{`/`[` and parses JSON-scanned whatever the
+Content-Type says, and gave a repeated or comma-joined Content-Type a 400. Known residual: JSON
+with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled as text is text-scanned, so
+an escaped `@` passes (see walkthrough).
+Version 1 documents are in `docs/ai-dlp-proxy/history/v1/`, version 2 in `history/v2/`.
 
 ### Stack
 
@@ -44,10 +50,14 @@ docs/       ssn.md, ai-dlp-proxy/ (factory documents)
 
 ### Rules
 
-- Typed code throughout. `mypy --strict` passes, and there is no `# type: ignore` and no `# noqa`.
+- Typed code throughout. `mypy --strict` passes, and there is no `# type: ignore` and no `# noqa`
+  (inline). The one config-level ruff ignore (`BLE001` for `app/server.py` in `pyproject.toml`)
+  covers the two deliberate blind catches; see design.md A17.
 - Invariants are enforced in one place, as design.md "Invariants" lists: header building sets
-  Content-Length from the final body, the cert cache does check-and-insert with no await, and
-  upstream TLS is always verified.
+  Content-Length from the final body and never lets `Connection` drop Host or Content-Type, the
+  cert cache does check-and-insert with no await, upstream TLS is always verified, a raw tunnel's
+  idleness is decided only by its both-direction watchdog, and the long response timeout is used
+  only for the response head.
 - Validate everything on the server: head size, body framing, one Content-Type, decoded size
   limit, encodings, and config via pydantic.
 - Never fall back to a text scan for JSON that could not be inspected (too deep, not

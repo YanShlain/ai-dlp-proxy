@@ -232,6 +232,31 @@ excluded, so `1123-45-67890` and parts of longer dashed IDs do not match.
 **Where detection runs:** on decoded JSON strings, so `jane@example.com` is caught. JSON keys
 are scanned as well as values. Request bodies only: URLs, headers and responses are not scanned.
 
+## Trade-offs: simplicity first
+
+**Decision: keep everything in memory, in one process.** For the sake of simplicity the proxy
+reads a whole request body into memory, scans it, redacts it, and sends it on with the right
+`Content-Length`. One asyncio process does everything. If the work grows, the scan can be moved
+to a sub-process or a worker later (see "Decision: two lanes for scanning" in section 2).
+
+- **Why this is simpler.** A secret can never be split across two pieces, because the scanner
+  always sees the whole body. Redaction changes the size, and the length is set once at the end.
+  JSON is parsed once and stays valid. There are no queues, no shared state and no second process
+  to start, stop or restart.
+- **What it costs.** Memory is one body per request (up to 10 MiB, plus the JSON parse), and a big
+  scan can hold up the event loop because `re` holds the GIL. Oversized bodies are not scanned at
+  all (`on_oversize: pass`).
+- **Why that is acceptable here.** The brief asks for clean, correct code over every feature,
+  and its example bodies are small. The limit is set in config, every skip is logged as an error,
+  and the memory cap is `max_body_bytes`.
+- **How it moves later.** The scan is one function, `inspect_body(body, content_type, redact)`,
+  that takes bytes and returns bytes, counts and hints. It has no connection state, so it can be
+  called in a process pool or a worker service without changing the proxy around it.
+
+**Other simple choices:** plain asyncio streams with my own HTTP/1.1 parser instead of a proxy
+framework; HTTP/1.1 only; one upstream connection per request; one in-memory certificate cache.
+Each is listed in section 4 with what I would do in production.
+
 ## 4. Known limitations
 
 - **HTTP/1.1 only.** No HTTP/2, no WebSocket (`Upgrade` gets 501), no pipelining.

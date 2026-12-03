@@ -5,7 +5,7 @@ redacts, blocks or logs email addresses and US Social Security Numbers in reques
 they leave the machine.
 
 - Code: `app/` (9 small modules, about 1,300 lines)
-- Tests: `tests/`, 206 pytest tests (about 40 s)
+- Tests: `tests/`, 214 pytest tests (about 40 s)
 - Full specification: [`docs/design.md`](docs/design.md). Code comments and test names cite its
   IDs (FR-n requirements, FM-n failure modes).
 - SSN background: [`docs/ssn.md`](docs/ssn.md)
@@ -36,7 +36,8 @@ ai_hosts: [api.anthropic.com, api.openai.com]   # MITM only these; tunnel everyt
 policy:                                        # every type must be listed
   email: redact                                # redact | block | log
   ssn: block
-max_body_bytes: 10485760                       # decoded size; larger gets 413
+max_body_bytes: 10485760                       # decoded size
+on_oversize: pass                              # pass (default) | reject (413)
 idle_timeout_seconds: 60
 upstream_response_timeout_seconds: 600         # a model call can think for minutes
 shutdown_grace_seconds: 5
@@ -114,8 +115,9 @@ first requests to one host create exactly one certificate.
 **Body pipeline** (`app/http1.py`, `app/scan.py`).
 
 - The body is read in full and decoded (chunked, gzip, deflate). Size is counted on the decoded
-  bytes, so a gzip bomb or a chunked body that grows past `max_body_bytes` gets 413 and is never
-  forwarded. A compressed body is forwarded decompressed, without `Content-Encoding`.
+  bytes and checked while reading, so a gzip bomb never expands past `max_body_bytes`. A
+  compressed body is forwarded decompressed, without `Content-Encoding`. What happens to a body
+  over the limit is the "Oversized bodies" decision below.
 - JSON or text: a body is scanned as JSON when declared `application/json` or `+json`, **or**
   when it starts with `{` or `[` and parses, whatever the `Content-Type` says. Otherwise a label
   of `text/plain` would hide an escaped `@` from the text scan.
@@ -130,13 +132,35 @@ request sends zero bytes upstream. The 403 body uses an Anthropic-style error en
 Claude Code displays:
 `{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`
 
-**Fail open, but only on a crash.** If the scan code raises, the original request is forwarded and
-`inspection_error` is logged with the exception class name only. Everything else that cannot be
-scanned fails **closed**, because forwarding it would be a known bypass:
+**Oversized bodies: pass through (decision).** The brief says to fail open, and scanning a huge
+body is what can stall the proxy. So with `on_oversize: pass` (the default), a body over
+`max_body_bytes` is **not scanned**: it is forwarded as it is, and an `oversize_skipped` error is
+logged (host and a reason word only: `declared_length`, `chunked` or `decoded_size`). This keeps
+the proxy fast and follows the brief. `on_oversize: reject` gives the old strict behaviour (413).
+
+- *Declared length* over the limit: the proxy reads nothing, sends the head, and streams the body
+  to the upstream as it arrives. *Chunked* over the limit: what was read so far goes out as one
+  chunk and the rest is relayed chunk by chunk. *Compressed*: the original compressed bytes are
+  forwarded with their `Content-Encoding`.
+- **gzip size shortcut:** the last 4 bytes of a gzip stream are its original size, so a gzip body
+  that claims more than the limit is skipped without decompressing it. Limitation: that field is
+  only the size of the last member, modulo 2^32, and the sender controls it. It can only cause a
+  skip, never extra work, because the real decode stays capped. But it means a small body can ask
+  to skip the scan. A strict upstream decoder rejects a wrong size, so this gains little, but
+  a lenient one might not.
+- **The trade-off:** anyone who can make a body bigger than the limit bypasses the scan. That is
+  why every skip is logged as an error and production should alert on it. A better answer is not
+  to skip but to send the body to a separate scanning service (see section 6).
+- Tests: `tests/builder/test_oversize_pass.py`. The locked 413 tests run with `on_oversize:
+  reject` (set in `tests/conftest.py`), so they still check the strict mode.
+
+**Fail open on a crash, and on size.** If the scan code raises, the original request is forwarded
+and `inspection_error` is logged with the exception class name only. Everything else that cannot
+be scanned fails **closed**, because forwarding it would be a known bypass:
 
 | Case | Response |
 |---|---|
-| Body over the limit (declared, chunked or decompressed) | 413 |
+| Body over the limit | forwarded unscanned (`on_oversize: pass`, default) or 413 (`reject`) |
 | Unknown `Content-Encoding` (for example `br`) | 415 |
 | JSON that cannot be fully inspected (too deep, not re-encodable, non-UTF-8 charset) | 400 |
 | Repeated or comma-joined `Content-Type` | 400 |
@@ -196,8 +220,14 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 - **HTTP/1.1 only.** No HTTP/2, no WebSocket (`Upgrade` gets 501), no pipelining.
 - **Request bodies only.** URL, query string, headers and responses are not inspected.
 - **Whole-body buffering.** Up to 10 MiB per request in memory, and a JSON parse costs several
-  times that. 100 hostile maximum-size requests could need over 1 GB. A legitimate prompt over
-  the limit gets 413.
+  times that. 100 hostile maximum-size requests could need over 1 GB. A body over the limit is
+  not buffered: it is streamed through unscanned (or gets 413 with `on_oversize: reject`).
+- **Oversized bodies are not inspected.** With the default `pass`, a body over the limit leaves
+  with any email or SSN inside it. This is the accepted cost of failing open and is logged.
+- **A hostile body can still freeze the loop.** The regexes are linear, but `re` holds the GIL,
+  so one scan of a body just under the limit (for example `a@a.a.a.…`, 10 MiB) blocked the event
+  loop for about 1.3 s in my measurement, even in `asyncio.to_thread`. A lower limit or a process
+  pool (section 6) is the fix.
 - **Sniffing gaps:** JSON with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled
   as text is text-scanned, so an escaped `@` inside it passes.
 - **Host matching is exact.** A new AI vendor subdomain is tunneled unscanned until it is added to
@@ -234,8 +264,10 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
   traffic at the OS level (a WFP driver on Windows, a Network Extension on macOS) and maps
   connections to processes.
 - **Protocols:** HTTP/2 (most AI web apps use it) and WebSocket.
-- **Streaming scan** with an overlap window instead of full buffering, and a global in-flight
-  byte budget that answers 503 under memory pressure.
+- **Streaming scan** with an overlap window instead of full buffering (the overlap must be at
+  least as long as the longest match), and a global in-flight byte budget that answers 503 under
+  memory pressure. Oversized bodies would go to a **separate scanner service** (a worker pod with
+  a queue, a timeout and its own fail-open or fail-closed choice) instead of being skipped.
 - **CPU:** a process pool for large scans (`re` and `json` hold the GIL), and an upstream
   connection pool per host.
 - **Policy and detectors** delivered and updated centrally, with per-app and per-user rules.
@@ -249,7 +281,7 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 
 ## 7. Tests
 
-`uv run pytest -q` runs 206 tests:
+`uv run pytest -q` runs 214 tests:
 
 | File | What it covers |
 |---|---|
@@ -260,7 +292,7 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 | `test_timeouts_and_headers.py` | Tunnel idle rule, kept headers, response timeout |
 | `test_risks.py` | One test per failure mode (FM-1 to FM-21): fail open, gzip bomb, smuggling, no values in logs, 502 on upstream TLS failure, graceful shutdown, ... |
 | `test_perf.py` | The event loop stays responsive during a 5 MiB scan |
-| `tests/builder/` | Internal tests added during implementation (Ctrl+C, failure paths, upstream) |
+| `tests/builder/` | Internal tests added during implementation (Ctrl+C, failure paths, upstream, oversized bodies) |
 
 The mock upstreams and a throwaway test CA are created in `tests/conftest.py`. No network access
 is needed.

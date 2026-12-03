@@ -53,6 +53,11 @@ def inspection_error(host: str, exc: BaseException) -> None:
     _error(logging.ERROR, "inspection_error", host, exc)
 
 
+def oversize_skipped(host: str, reason: str) -> None:
+    """A body over the limit was forwarded without inspection (reason is a fixed word)."""
+    _emit(logging.ERROR, {"event": "oversize_skipped", "host": host, "reason": reason})
+
+
 def upstream_error(host: str, exc: BaseException) -> None:
     _error(logging.WARNING, "upstream_error", host, exc)
 

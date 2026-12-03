@@ -31,7 +31,7 @@ curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
 ## Tests
 
 ```
-uv run pytest -q                 # 206 tests, about 40 s
+uv run pytest -q                 # 214 tests, about 40 s
 uv run ruff check .
 uv run mypy --strict app tests
 ```
@@ -43,5 +43,5 @@ app/        config.py, detectors.py, scan.py, policy.py, http1.py, mitm.py, serv
 tests/      unit, integration and risk tests (mock upstreams, no network needed)
 scripts/    Claude Code demo helpers
 docs/       design.md (full spec), ssn.md (SSN rules)
-config.yaml sample policy: email redact, ssn block
+config.yaml sample policy: email redact, ssn block; oversized bodies pass unscanned (logged)
 ```

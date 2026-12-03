@@ -64,6 +64,7 @@ class ProxyHarness:
             "ai_hosts": ["localhost"] if ai_hosts is None else ai_hosts,
             "policy": policy or {"email": "redact", "ssn": "redact"},
             "max_body_bytes": max_body_bytes,
+            "on_oversize": "reject",  # the locked 413 tests; the default is "pass"
             "shutdown_grace_seconds": 1,
             "ca_dir": str(self.ca_dir),
         }

@@ -38,6 +38,9 @@ class Config(BaseModel):
     ai_hosts: tuple[str, ...]
     policy: Policy
     max_body_bytes: int = Field(10_485_760, ge=1)
+    # Over max_body_bytes: "pass" forwards the request unscanned and logs an error (fail open, as
+    # the brief asks); "reject" answers 413.
+    on_oversize: Literal["pass", "reject"] = "pass"
     ca_dir: Path = Field(default_factory=_default_ca_dir)
     idle_timeout_seconds: float = Field(60, gt=0)
     # Wait for the upstream response head: a non-streaming model call can think for minutes.

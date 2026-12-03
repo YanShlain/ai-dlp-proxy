@@ -302,6 +302,24 @@ Each is listed in section 4 with what I would do in production.
 
 ## 6. Taking it to production
 
+**What breaks first: memory.** The proxy holds each request body in memory (see "Trade-offs"), so
+at the scale of thousands of developers it runs out of memory before it runs out of anything
+else. The first three steps, in order:
+
+1. **Scale out.** Run many instances behind a load balancer, with a rate limit per user and a cap
+   on the bytes of bodies in flight per instance. When an instance is full it answers `503 try
+   again` instead of crashing.
+2. **Run it as a container** (one image, a health check on `/healthz`, memory limits, autoscaling
+   on memory and request wait time) so instances can be added and replaced automatically.
+3. **Make sure all traffic goes through it.** Layers: DNS that points the AI hostnames at the
+   proxy, a firewall rule that blocks AI traffic that does not come through the proxy, and an
+   agent at the OS level on the device (next bullet).
+
+Then, for large bodies, the **two-lane design** (section 2): big bodies are handled separately
+from normal small ones, so one big upload cannot slow everyone else.
+
+The rest of the list:
+
 - **Traffic capture:** a system proxy alone is easy to bypass. A real endpoint agent captures
   traffic at the OS level (a WFP driver on Windows, a Network Extension on macOS) and maps
   connections to processes.
@@ -316,9 +334,14 @@ Each is listed in section 4 with what I would do in production.
   More detectors (cards, keys and tokens, source code) and context scoring.
 - **CA lifecycle:** per-device CA in the OS key store (non-exportable key), rotation, and
   installation by MDM.
-- **Observability:** metrics (requests, actions, inspection errors, latency), an alert on any
-  `inspection_error` (fail open means a crashing scanner silently forwards everything), and
-  shipping log lines to a SIEM.
+- **Observability (how I would know it works):** metrics for requests, actions, latency (p50 and
+  p99 per body size), memory use, and event-loop lag. Alerts on any `inspection_error` (fail open
+  means a crashing scanner silently forwards everything), on a rising count of `oversize_skipped`
+  (someone may be dodging the scan on purpose), and on memory or wait time near the limit. Log
+  lines go to a SIEM. They already hold type, count, host and a masked hint, never a value.
+- **Ownership:** a security team owns the host list, the policy and the detectors and changes
+  them centrally. Developers cannot change them. The platform team owns the deployment and the
+  alerts.
 - **Packaging:** a signed service with auto-update, a watchdog and a tamper-resistant config.
 
 ## 7. Tests

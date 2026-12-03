@@ -1,4 +1,4 @@
-# AI DLP proxy config (see docs/ai-dlp-proxy/design.md, "Config file").
+# AI DLP proxy config (see docs/design.md, "Config file").
 listen_host: 127.0.0.1
 listen_port: 3636
 ai_hosts:                 # bare host names; only these are intercepted (MITM), others are tunneled

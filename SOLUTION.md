@@ -1,0 +1,264 @@
+# SOLUTION: Mini AI-Traffic DLP Proxy
+
+A local HTTP/HTTPS proxy, in Python with asyncio, that intercepts traffic to AI services and
+redacts, blocks or logs email addresses and US Social Security Numbers in request bodies before
+they leave the machine.
+
+- Code: `app/` (9 small modules, about 1,300 lines)
+- Tests: `tests/`, 206 pytest tests (about 40 s)
+- Full specification: [`docs/design.md`](docs/design.md). Code comments and test names cite its
+  IDs (FR-n requirements, FM-n failure modes).
+- SSN background: [`docs/ssn.md`](docs/ssn.md)
+
+## 1. How to run it
+
+Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/). Claude Code only for the demo.
+
+```
+uv sync
+uv run dlp-proxy --config config.yaml      # listens on 127.0.0.1:3636, Ctrl+C stops cleanly
+```
+
+Tests and checks:
+
+```
+uv run pytest -q
+uv run ruff check .
+uv run mypy --strict app tests
+```
+
+### Configuration (`config.yaml`)
+
+```yaml
+listen_host: 127.0.0.1
+listen_port: 3636
+ai_hosts: [api.anthropic.com, api.openai.com]   # MITM only these; tunnel everything else
+policy:                                        # every type must be listed
+  email: redact                                # redact | block | log
+  ssn: block
+max_body_bytes: 10485760                       # decoded size; larger gets 413
+idle_timeout_seconds: 60
+upstream_response_timeout_seconds: 600         # a model call can think for minutes
+shutdown_grace_seconds: 5
+```
+
+An invalid config (a missing type, an unknown action or key) stops the proxy at startup with
+exit code 2 and a `config error:` message. The proxy never runs with a partial policy.
+
+### Trusting the CA
+
+On first start the proxy creates a local CA in `data/ca/` (`ca.pem`, and `ca-key.pem` with
+owner-only permissions where the OS supports it). Print the path with:
+
+```
+uv run dlp-proxy --config config.yaml --print-ca-path
+```
+
+Trust it only in the client you want to inspect. Do not add it to the system store. For Node
+clients such as Claude Code, use `NODE_EXTRA_CA_CERTS`. That adds the CA to Node's normal trust
+store, so TLS verification stays fully on.
+
+### Claude Code through the proxy (requirement 7)
+
+Start the proxy in one terminal, then in another:
+
+```
+# PowerShell
+scripts/claude-via-proxy.ps1
+# bash
+scripts/claude-via-proxy.sh
+```
+
+The scripts set `HTTPS_PROXY=http://127.0.0.1:3636` and `NODE_EXTRA_CA_CERTS=<ca.pem>`, then
+start `claude`. SSL verification is not disabled anywhere.
+
+Prompt: `My email is jane.doe@example.com and my SSN is 123-45-6789`
+
+- With the sample config (`email: redact`, `ssn: block`), Claude Code shows API error 403
+  `blocked_by_dlp` with `data_types: ["email","ssn"]`. Nothing was sent to Anthropic.
+- With both types on `redact`, the model receives `[REDACTED_EMAIL]` and `[REDACTED_SSN]`, and the
+  proxy logs one line such as:
+  `{"event":"request","host":"api.anthropic.com","method":"POST","action":"redact","types":{"email":1,"ssn":1},"hints":{"email":["j***@example.com"],"ssn":["***-**-6789"]},"status":200,...}`
+
+## 2. Design choices
+
+**Plain asyncio streams, no proxy framework.** One task per client connection. I own the HTTP/1.1
+parsing (`app/http1.py`), so framing and the "nothing unscanned leaves" rule are fully in my
+hands. The cost is a parser to maintain, and HTTP/2 and WebSocket are not supported (ALPN is
+pinned to `http/1.1`, and `Upgrade` gets 501).
+
+**Request flow.**
+
+1. A plain HTTP request is inspected, then forwarded.
+2. `CONNECT` to a host in `ai_hosts` (exact, lower-cased match) gets `200`. The proxy then does a
+   TLS handshake with a leaf certificate for that host, signed by the local CA, and runs the same
+   pipeline on the decrypted requests.
+3. `CONNECT` to any other host becomes a raw byte tunnel that is never decrypted. It stays open
+   while either direction moves, and closes after `idle_timeout_seconds` of total silence.
+4. Upstream TLS is always verified against the system trust store.
+
+**Certificates** (`app/mitm.py`). An EC P-256 CA, one leaf key per process, and one cached
+`SSLContext` per host. The cache does check-and-insert with no `await` in between, so concurrent
+first requests to one host create exactly one certificate.
+
+**Body pipeline** (`app/http1.py`, `app/scan.py`).
+
+- The body is read in full and decoded (chunked, gzip, deflate). Size is counted on the decoded
+  bytes, so a gzip bomb or a chunked body that grows past `max_body_bytes` gets 413 and is never
+  forwarded. A compressed body is forwarded decompressed, without `Content-Encoding`.
+- JSON or text: a body is scanned as JSON when declared `application/json` or `+json`, **or**
+  when it starts with `{` or `[` and parses, whatever the `Content-Type` says. Otherwise a label
+  of `text/plain` would hide an escaped `@` from the text scan.
+- JSON is scanned on decoded keys and string values, then re-serialized, so the result is always
+  valid JSON. Text is scanned as UTF-8 (`surrogateescape`, so non-UTF-8 bytes survive unchanged).
+- `Content-Length` is computed from the final bytes in one function (`upstream_head`), so it is
+  correct after a redaction. A chunked request is forwarded with a correct `Content-Length`.
+
+**Policy** (`app/policy.py`). `decide()` takes the types found and returns the strongest action:
+block > redact > log. A block is decided before any upstream socket is opened, so a blocked
+request sends zero bytes upstream. The 403 body uses an Anthropic-style error envelope that
+Claude Code displays:
+`{"type":"error","error":{"type":"blocked_by_dlp","message":"Request blocked: contains sensitive data","data_types":["email","ssn"]}}`
+
+**Fail open, but only on a crash.** If the scan code raises, the original request is forwarded and
+`inspection_error` is logged with the exception class name only. Everything else that cannot be
+scanned fails **closed**, because forwarding it would be a known bypass:
+
+| Case | Response |
+|---|---|
+| Body over the limit (declared, chunked or decompressed) | 413 |
+| Unknown `Content-Encoding` (for example `br`) | 415 |
+| JSON that cannot be fully inspected (too deep, not re-encodable, non-UTF-8 charset) | 400 |
+| Repeated or comma-joined `Content-Type` | 400 |
+| Request smuggling: `Content-Length` with `Transfer-Encoding`, or differing lengths | 400 |
+| Head over 64 KiB | 431 |
+
+`ProxyError` is re-raised before the broad `except`, so a 400 or 413 can never turn into a
+fail-open forward.
+
+**Not blocking the event loop.** Bodies of 64 KiB or more are scanned in `asyncio.to_thread`. Both
+regexes are linear-time (ASCII classes, anchoring lookbehinds, no nested quantifiers). A test
+checks that a small request is answered in under 1 s while a 5 MiB body is being scanned.
+
+**Logging** (`app/logs.py`). One JSON line per request: host, method, action, counts per type, at
+most 3 masked hints (`j***@example.com`, `***-**-6789`), status and duration. No path, query,
+header values or `str(exc)` are ever logged, and the 403 body names types only.
+
+**Upstream and shutdown.** On connect or TLS failure the client gets 502, both sockets are closed,
+and no task is leaked. Responses, including SSE streams, are relayed as they arrive, not buffered.
+On Ctrl+C the proxy stops accepting, gives in-flight requests `shutdown_grace_seconds`, closes
+everything and exits 0.
+
+**Header hygiene.** Hop-by-hop headers and the tokens listed in `Connection` are removed, except
+`Host` and `Content-Type`. A client cannot use `Connection: content-type` to make the upstream
+see a different body type from the one that was scanned.
+
+## 3. Detection trade-offs (`app/detectors.py`)
+
+Each detector is one function that returns `Match(type, start, end, value)`.
+
+**Email:**
+`(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?![A-Za-z0-9-])`
+
+- Catches the addresses people actually type: plus-addressing, dots, subdomains, multi-part TLDs
+  (`a.b+tag@mail.example.co.uk`).
+- Misses quoted local parts (`"john doe"@x.com`), IP-literal domains (`a@[10.0.0.1]`) and
+  non-ASCII addresses. These are rare in prompts.
+- Accepts some RFC-invalid forms such as `a..b@x.io`. For a DLP gate, over-matching costs one
+  needless redaction, while under-matching costs a leak, so I lean towards matching.
+- Does not catch obfuscation (`jane at example dot com`). That needs a different kind of
+  detector.
+
+**SSN:** `AAA-GG-SSSS` with dashes only, plus the SSA rules for numbers that are never issued:
+area `000`, `666` or `9xx`; group `00`; serial `0000` (see `docs/ssn.md`). Digit neighbours are
+excluded, so `1123-45-67890` and parts of longer dashed IDs do not match.
+
+- Lower false positives than "any 9 digits", but `123456789` and `123 45 6789` pass. Matching
+  those would flag phone numbers, order IDs and timestamps all day. In production I'd add them
+  only with context (a nearby "SSN" or "social security" keyword).
+- A format check cannot tell whether a number was ever issued.
+
+**Where detection runs:** on decoded JSON strings, so `jane@example.com` is caught. JSON keys
+are scanned as well as values. Request bodies only: URLs, headers and responses are not scanned.
+
+## 4. Known limitations
+
+- **HTTP/1.1 only.** No HTTP/2, no WebSocket (`Upgrade` gets 501), no pipelining.
+- **Request bodies only.** URL, query string, headers and responses are not inspected.
+- **Whole-body buffering.** Up to 10 MiB per request in memory, and a JSON parse costs several
+  times that. 100 hostile maximum-size requests could need over 1 GB. A legitimate prompt over
+  the limit gets 413.
+- **Sniffing gaps:** JSON with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled
+  as text is text-scanned, so an escaped `@` inside it passes.
+- **Host matching is exact.** A new AI vendor subdomain is tunneled unscanned until it is added to
+  `ai_hosts`. A client that ignores `HTTPS_PROXY`, or a host not on the list, bypasses inspection
+  completely.
+- **Cert-pinned clients** fail the MITM handshake. There is no automatic fallback to a tunnel.
+- **Masked hints** reveal the first character of the local part (`a***@x.io`).
+- **Long head wait.** The 600 s wait for a response head does not notice a client that has already
+  disconnected, so that socket is held until the head arrives or the timeout passes.
+- **One new upstream connection per request** (no pooling), and only one process with an in-memory
+  cert cache.
+- **CA key.** Anyone holding `ca-key.pem` can intercept this machine's traffic for the CA's
+  lifetime. On Windows the file is only made read-only, not owner-only.
+
+## 5. Bonus items
+
+| Item | Status |
+|---|---|
+| gzip bodies | **Done**: gzip and deflate are decoded, scanned and size-limited (bomb-safe). Unknown encodings get 415 |
+| Chunked inspection | **Done**: chunked bodies are decoded, scanned and re-sent with `Content-Length` |
+| Response inspection | Not built: relay the response through the same scan. For SSE, scan each `data:` event with a small overlap buffer |
+| Another detector | Not built: one function plus one entry in `DETECTORS`. Credit cards with a Luhn check would be next |
+| Tunnel fallback for cert-pinned hosts | Not built: on a client TLS alert during the MITM handshake, remember the host for a while and tunnel the next `CONNECT` to it (and log that) |
+| Latency benchmark | Not built: a pytest-benchmark or `hey`/`wrk` run through the proxy against the mock, reporting p50/p99 overhead per body size |
+
+## 6. Taking it to production
+
+- **Traffic capture:** a system proxy alone is easy to bypass. A real endpoint agent captures
+  traffic at the OS level (a WFP driver on Windows, a Network Extension on macOS) and maps
+  connections to processes.
+- **Protocols:** HTTP/2 (most AI web apps use it) and WebSocket.
+- **Streaming scan** with an overlap window instead of full buffering, and a global in-flight
+  byte budget that answers 503 under memory pressure.
+- **CPU:** a process pool for large scans (`re` and `json` hold the GIL), and an upstream
+  connection pool per host.
+- **Policy and detectors** delivered and updated centrally, with per-app and per-user rules.
+  More detectors (cards, keys and tokens, source code) and context scoring.
+- **CA lifecycle:** per-device CA in the OS key store (non-exportable key), rotation, and
+  installation by MDM.
+- **Observability:** metrics (requests, actions, inspection errors, latency), an alert on any
+  `inspection_error` (fail open means a crashing scanner silently forwards everything), and
+  shipping log lines to a SIEM.
+- **Packaging:** a signed service with auto-update, a watchdog and a tamper-resistant config.
+
+## 7. Tests
+
+`uv run pytest -q` runs 206 tests:
+
+| File | What it covers |
+|---|---|
+| `test_detectors.py` | Detector unit tests, the brief's tricky cases, invalid SSNs, regex backtracking |
+| `test_integration.py` | End to end through the proxy to a local mock server: redact, block, log, HTTPS MITM, tunnel |
+| `test_scan.py`, `test_policy.py`, `test_config.py` | JSON and text scanning, precedence, config validation |
+| `test_content_type.py` | JSON sniffing and repeated Content-Type |
+| `test_timeouts_and_headers.py` | Tunnel idle rule, kept headers, response timeout |
+| `test_risks.py` | One test per failure mode (FM-1 to FM-21): fail open, gzip bomb, smuggling, no values in logs, 502 on upstream TLS failure, graceful shutdown, ... |
+| `test_perf.py` | The event loop stays responsive during a 5 MiB scan |
+| `tests/builder/` | Internal tests added during implementation (Ctrl+C, failure paths, upstream) |
+
+The mock upstreams and a throwaway test CA are created in `tests/conftest.py`. No network access
+is needed.
+
+`app/main.py` also exposes a tiny ASGI app (`/healthz`, `/openapi.json`). My build pipeline used
+it for a smoke boot check. It is not part of the proxy path.
+
+## 8. How I worked and time spent
+
+I built this with Claude Code as a pair programmer, test-first: requirements and a design with an
+explicit failure-mode list, then acceptance and risk tests written before the code, then the
+implementation, then automated checks (pytest, ruff, `mypy --strict`) and a review pass for each
+version. I made the design decisions, wrote parts of the code myself (the tunnel idle rule, the
+upstream response timeout, the kept headers), and reviewed all of it.
+
+Time spent: about 5 hours, on 3 December 2026.

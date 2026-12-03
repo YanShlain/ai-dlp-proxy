@@ -11,6 +11,8 @@ A local HTTP/HTTPS proxy that sits between a client (for example Claude Code) an
 - Each type (`email`, `ssn`) has an action in `config.yaml`: `redact` (replace with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forward), `block` (403 with the data types found, never the values) or `log`. Block beats redact, and redact beats log.
 - JSON bodies are scanned on keys and string values and stay valid JSON. A body is treated as JSON when it is declared `application/json` (or `+json`) or when it starts with `{` or `[` and parses, whatever the `Content-Type` says. Other bodies are scanned as UTF-8 text. JSON that cannot be fully inspected (too deep, not re-encodable, declared in a non-UTF-8 charset) gets 400. A request with a repeated or comma-joined `Content-Type` also gets 400. Content-Length is fixed after a change, and chunked and gzip/deflate bodies are decoded first.
 - A body over `max_body_bytes` (default 10 MiB) gets 413 and is never forwarded. Unknown `Content-Encoding` gets 415.
+- A non-AI `CONNECT` tunnel stays open while bytes move in either direction and closes only after `idle_timeout_seconds` (default 60) with no traffic at all. A `Connection` header from the client cannot remove `Host` or `Content-Type` from the upstream request.
+- The wait for the upstream response head (including `1xx` heads) uses `upstream_response_timeout_seconds` (default 600, must be above 0), because a model call can think for minutes. Connect, client reads and upstream body reads still use `idle_timeout_seconds`; an upstream that never answers gets 502.
 - Logs hold only type, count, host and a masked hint such as `j***@example.com`. If the scan code crashes, the original request is forwarded and the error class is logged (fail open).
 
 ### Run
@@ -46,7 +48,7 @@ curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
 ### Tests
 
 ```
-uv run pytest -q                 # 183 tests, about 19 s
+uv run pytest -q                 # 206 tests, about 37 s
 uv run ruff check .
 uv run mypy --strict app tests
 ```

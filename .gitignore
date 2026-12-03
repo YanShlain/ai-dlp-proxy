@@ -29,3 +29,12 @@ coverage/
 *.sqlite3
 /docs/ai-dlp-proxy/rounds/
 /docs/ai-dlp-proxy/progress.md
+
+# local AI tooling and interview notes (kept on disk, not published)
+.claude/
+AGENTS.md
+CLAUDE.md
+docs/ai-dlp-proxy/
+docs/INTERVIEW.md
+docs/OPTIONAL_REQUIREMENTS.md
+docs/ORIGINAL_REQUIREMENTS.md

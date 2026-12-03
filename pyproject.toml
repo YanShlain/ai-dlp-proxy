@@ -28,6 +28,10 @@ testpaths = ["tests"]
 line-length = 100
 extend-exclude = [".claude", "factory"]
 
+[tool.ruff.lint.per-file-ignores]
+# Two deliberate blind catches: the connection-task guard and the FR-13 fail-open.
+"app/server.py" = ["BLE001"]
+
 [tool.mypy]
 strict = true
 

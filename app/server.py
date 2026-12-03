@@ -317,10 +317,14 @@ class ProxyServer:
             return
         try:
             writer.write(_ESTABLISHED)
-            # Not an AI host: a raw byte pipe, nothing is inspected (FR-3).
+            # Not an AI host: a raw byte pipe, nothing is inspected (FR-3). The tunnel is idle
+            # only when neither direction moved for the idle timeout: one silent side (a client
+            # waiting on a long download) must not cut the other.
+            last_seen = [time.monotonic()]
             pipes = {
-                asyncio.create_task(self._pipe(reader, up_writer)),
-                asyncio.create_task(self._pipe(up_reader, writer)),
+                asyncio.create_task(self._pipe(reader, up_writer, last_seen)),
+                asyncio.create_task(self._pipe(up_reader, writer, last_seen)),
+                asyncio.create_task(self._idle_watch(last_seen)),
             }
             try:
                 await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
@@ -331,13 +335,20 @@ class ProxyServer:
         finally:
             up_writer.close()
 
-    async def _pipe(self, src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+    async def _pipe(
+        self, src: asyncio.StreamReader, dst: asyncio.StreamWriter, last_seen: list[float]
+    ) -> None:
         with contextlib.suppress(OSError, TimeoutError):
             while True:
-                async with asyncio.timeout(self._timeout):
-                    data = await src.read(http1.COPY_SIZE)
+                data = await src.read(http1.COPY_SIZE)  # idle is judged by _idle_watch
                 if not data:
                     return
+                last_seen[0] = time.monotonic()
                 dst.write(data)
                 async with asyncio.timeout(self._timeout):
                     await dst.drain()
+
+    async def _idle_watch(self, last_seen: list[float]) -> None:
+        """Returns once no byte moved in either direction for the idle timeout."""
+        while (left := last_seen[0] + self._timeout - time.monotonic()) > 0:
+            await asyncio.sleep(left)

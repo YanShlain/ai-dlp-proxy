@@ -11,6 +11,5 @@
 - The user is in an interview, often sharing the screen: keep answers short and plain, and say
   what you are about to do before long-running steps.
 - The DLP proxy design is in `docs/design.md`; decisions and limitations are in `SOLUTION.md`.
-  This is version 3 (tunnel idle rule, Host and Content-Type kept, separate upstream response
-  timeout).
+  The factory job files (spec, tests, walkthrough, progress) are in `docs/ai-dlp-proxy/`.
 - Never commit secrets. Don't push or open pull requests unless the user asks.

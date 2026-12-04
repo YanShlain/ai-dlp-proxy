@@ -25,7 +25,7 @@ EMAIL = b"mail jane.doe@example.com "
 def _config(tmp_path: Path, on_oversize: str | None) -> Config:
     data: dict[str, object] = {
         "listen_port": 0,
-        "ai_hosts": [],
+        "ai_hosts": ["127.0.0.1"],  # the mock upstream is an AI host: inspected (FR-25)
         "policy": {"email": "redact", "ssn": "block"},
         "max_body_bytes": 1024,
         "shutdown_grace_seconds": 1,

@@ -61,7 +61,7 @@ class ProxyHarness:
         return {
             "listen_host": "127.0.0.1",
             "listen_port": 0,
-            "ai_hosts": ["localhost"] if ai_hosts is None else ai_hosts,
+            "ai_hosts": ["localhost", "127.0.0.1"] if ai_hosts is None else ai_hosts,
             "policy": policy or {"email": "redact", "ssn": "redact"},
             "max_body_bytes": max_body_bytes,
             "on_oversize": "reject",  # the locked 413 tests; the default is "pass"
@@ -123,6 +123,7 @@ def proxied_client(
 # locked test files stay untouched.
 _MARKER_BY_FILE = {
     "test_integration.py": "acceptance",
+    "test_passthrough.py": "acceptance",
     "test_risks.py": "security",
     "test_timeouts_and_headers.py": "protocol",
     "test_content_type.py": "unit",

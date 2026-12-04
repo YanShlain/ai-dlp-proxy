@@ -92,6 +92,25 @@ async def test_internal_upstream_that_never_answers_is_a_502(
         await proxy.stop()
 
 
+async def test_internal_passthrough_malformed_chunk_is_a_502(
+    tmp_path: Path, silent_upstream: int
+) -> None:
+    # Given a non-AI host (ai_hosts is empty) and a chunked body with a bad chunk-size line
+    proxy = await _start_proxy(tmp_path, response_timeout=5)
+    try:
+        data = (
+            f"POST http://127.0.0.1:{silent_upstream}/ HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{silent_upstream}\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "zz\r\nhello\r\n0\r\n\r\n"
+        ).encode()
+        # When it is streamed through the passthrough path
+        resp = await raw_exchange(proxy.port, data)
+        # Then the exchange ends with a 502, not a hang or a crash (B3)
+        assert resp.status == 502
+    finally:
+        await proxy.stop()
+
+
 def test_internal_connection_cannot_drop_host_or_content_type() -> None:
     # Given a request whose Connection header lists end-to-end headers
     req = Message(

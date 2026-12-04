@@ -1,7 +1,7 @@
 # AI DLP proxy config (see docs/design.md, "Config file").
 listen_host: 127.0.0.1
 listen_port: 3636
-ai_hosts:                 # bare host names; only these are intercepted (MITM), others are tunneled
+ai_hosts:                 # bare host names; only these are inspected (HTTPS via MITM, plain HTTP too), others pass untouched
   - api.anthropic.com
   - api.openai.com
 policy:                   # every type must be listed: redact | block | log

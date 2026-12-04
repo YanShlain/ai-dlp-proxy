@@ -6,7 +6,8 @@ redacts them, blocks the request or only logs them, before anything leaves the m
 
 **Read [`SOLUTION.md`](SOLUTION.md)**: how to run it and trust the CA, design choices, detection
 trade-offs, known limitations and time spent. The full specification is in
-[`docs/design.md`](docs/design.md).
+[`docs/design.md`](docs/design.md). The factory job files for this version (spec, tests,
+walkthrough, progress) are in [`docs/ai-dlp-proxy/`](docs/ai-dlp-proxy/).
 
 ## Quick start
 
@@ -21,17 +22,21 @@ uv run dlp-proxy --config config.yaml --print-ca-path  # CA for NODE_EXTRA_CA_CE
 Claude Code through the proxy (TLS verification stays on): `scripts/claude-via-proxy.ps1` or
 `scripts/claude-via-proxy.sh`.
 
-Plain HTTP example:
+Only hosts in `ai_hosts` are inspected, on HTTPS (CONNECT) and on plain HTTP. Every other host is
+forwarded untouched (no scan, no size limit). Plain HTTP example, with `example.com` added to
+`ai_hosts` in `config.yaml`:
 
 ```
 curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
   -d '{"m":"mail jane@example.com"}' http://example.com/
 ```
 
+Without that entry the same request is forwarded as sent and logged with `"action":"passthrough"`.
+
 ## Tests
 
 ```
-uv run pytest -q                 # 213 tests, about 40 s
+uv run pytest -q                 # 213 tests plus 21 in tests/test_passthrough.py, about 40 s
 uv run pytest -m acceptance      # the 25 end-to-end tests that prove the brief
 uv run ruff check .
 uv run mypy --strict app tests

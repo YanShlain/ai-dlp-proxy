@@ -6,19 +6,13 @@ Purpose: a local HTTP/HTTPS proxy that intercepts traffic to AI services and red
 logs email addresses and US SSNs in request bodies before they leave the machine.
 Design: `docs/design.md`. Decisions, limitations and how to run it: `SOLUTION.md`.
 Brief: `docs/ORIGINAL_REQUIREMENTS.md`, `docs/OPTIONAL_REQUIREMENTS.md`.
-Status: version 3 (tunnel idle rule, Host and Content-Type kept, response timeout): gate PASS, review
-PASS. Now 205 tests: after v3 the ASGI gate shim and `tests/test_shim.py` were removed, and
-body bytes change only after a redaction (`tests/builder/test_internal_original_bytes.py`).
-It records three changes made by hand: a raw tunnel closes only when both directions are idle
-(FR-22, `app/server.py`), `Connection` cannot remove Host or Content-Type upstream (FR-23,
-`app/http1.py`), and the config key `upstream_response_timeout_seconds` (default 600, above 0)
-bounds only the wait for the upstream response head (FR-24, `app/config.py`, `config.yaml`).
-`pyproject.toml` has a config-level `per-file-ignores` `"app/server.py" = ["BLE001"]` for two
-deliberate blind catches. Keep it: `uv run ruff check .` needs it (no inline `# noqa`).
-Version 2 (FR-20, FR-21) made a body that starts with `{`/`[` and parses JSON-scanned whatever the
-Content-Type says, and gave a repeated or comma-joined Content-Type a 400. Known residual: JSON
-with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled as text is text-scanned, so
-an escaped `@` passes (see `SOLUTION.md`, Known limitations).
+Job files (spec, tests, walkthrough, progress): `docs/ai-dlp-proxy/`.
+Inspection scope: only hosts in `ai_hosts` are inspected, for HTTPS (MITM) and plain HTTP alike.
+The decision uses the target host, never the `Host` header. Other hosts pass untouched: CONNECT
+gets a raw tunnel, plain HTTP is streamed as sent (framing checks only). `tests/conftest.py` lists
+`localhost` and `127.0.0.1` in `ai_hosts` so the tests reach the inspected path.
+Known limitation: JSON with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled as
+text is text-scanned, so an escaped `@` passes (see `SOLUTION.md`, Known limitations).
 
 ### Stack
 
@@ -53,14 +47,15 @@ docs/       design.md, ssn.md, ORIGINAL_REQUIREMENTS.md, OPTIONAL_REQUIREMENTS.m
 
 - Typed code throughout. `mypy --strict` passes, and there is no `# type: ignore` and no `# noqa`
   (inline). The one config-level ruff ignore (`BLE001` for `app/server.py` in `pyproject.toml`)
-  covers the two deliberate blind catches; see design.md A17.
+  covers the two deliberate blind catches; keep it, `uv run ruff check .` needs it.
 - Invariants are enforced in one place, as design.md "Invariants" lists: header building sets
   Content-Length from the final body and never lets `Connection` drop Host or Content-Type, the
   cert cache does check-and-insert with no await, upstream TLS is always verified, a raw tunnel's
   idleness is decided only by its both-direction watchdog, and the long response timeout is used
   only for the response head.
 - Validate everything on the server: head size, body framing, one Content-Type, decoded size
-  limit, encodings, and config via pydantic.
+  limit, encodings, and config via pydantic. The Content-Type, size and encoding rules apply to
+  AI hosts only; head size and framing apply to every request.
 - Never fall back to a text scan for JSON that could not be inspected (too deep, not
   re-encodable, non-UTF-8 declared charset): it gets 400 (design.md A7, A12).
 - Never log or return a sensitive value. Log only type, count, host, masked hint and exception

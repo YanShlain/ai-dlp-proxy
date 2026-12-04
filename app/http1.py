@@ -155,9 +155,10 @@ async def read_request_head(reader: asyncio.StreamReader, timeout: float) -> Mes
 
 @dataclass
 class Skip:
-    """A body over the limit that is forwarded unscanned (`on_oversize: pass`)."""
+    """A body forwarded unscanned: over the limit (`on_oversize: pass`) or to a non-AI host."""
 
-    reason: str  # declared_length | chunked | decoded_size (a fixed word, safe to log)
+    # declared_length | chunked | decoded_size | stream_chunked (a fixed word, safe to log)
+    reason: str
     length: int = 0  # declared_length: bytes still unread; chunked: size of the open chunk
 
 
@@ -175,6 +176,34 @@ class _ChunkedOverflow(Exception):
         self.prefix, self.size = prefix, size
 
 
+def _framing(req: Message) -> tuple[bool, int, bool]:
+    """(chunked, Content-Length or 0, has Content-Length), or BadRequest. Shared by `read_body`
+    and `read_passthrough`, so every plain HTTP request has one unambiguous end."""
+    te = req.values("transfer-encoding")
+    cl = {v.strip() for raw in req.values("content-length") for v in raw.split(",")}
+    # Request smuggling: CL+TE, TE other than exactly chunked, differing CLs (FM-10, FM-33).
+    if te and (cl or len(te) != 1 or te[0].strip().lower() != "chunked"):
+        raise BadRequest
+    if len(cl) > 1 or (cl and not _DIGITS.fullmatch(next(iter(cl)))):
+        raise BadRequest
+    return bool(te), int(next(iter(cl))) if cl else 0, bool(cl)
+
+
+async def read_passthrough(req: Message, writer: asyncio.StreamWriter, timeout: float) -> Body:
+    """A non-AI request body (FR-25): framing checks only, no body byte read. The caller streams
+    it to the upstream unchanged through `relay_request_rest`."""
+    chunked, length, has_cl = _framing(req)
+    if (chunked or length) and "100-continue" in req.tokens("expect"):
+        writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        async with asyncio.timeout(timeout):
+            await writer.drain()
+    if chunked:
+        return Body(b"", True, False, b"", Skip("stream_chunked"))
+    if length:
+        return Body(b"", True, False, b"", Skip("declared_length", length))
+    return Body(b"", has_cl, False, b"")
+
+
 async def read_body(
     req: Message,
     reader: asyncio.StreamReader,
@@ -189,20 +218,12 @@ async def read_body(
     were fully read and decoded under the limit (FR-16). With it, a body over the limit comes
     back with `skip` set: the caller forwards it as it is and logs an error.
     """
-    te = req.values("transfer-encoding")
-    cl = {v.strip() for raw in req.values("content-length") for v in raw.split(",")}
-    # Request smuggling: CL+TE, TE other than exactly chunked, differing CLs (FM-10).
-    if te and (cl or len(te) != 1 or te[0].strip().lower() != "chunked"):
-        raise BadRequest
-    if len(cl) > 1 or (cl and not _DIGITS.fullmatch(next(iter(cl)))):
-        raise BadRequest
+    chunked, length, has_cl = _framing(req)
     # FR-21 check (FM-20): one Content-Type at most, with no comma in its media type, so the
     # proxy and the upstream cannot disagree on the body type.
     content_types = req.values("content-type")
     if len(content_types) > 1 or (content_types and "," in content_types[0].split(";", 1)[0]):
         raise BadRequest
-    chunked = bool(te)
-    length = int(next(iter(cl))) if cl else 0
 
     encoding = (req.get("content-encoding") or "identity").strip().lower()
     if encoding != "identity" and encoding not in _DECODERS:
@@ -226,8 +247,8 @@ async def read_body(
     except (asyncio.LimitOverrunError, ValueError):
         raise BadRequest from None
     if encoding == "identity" or not raw:
-        return Body(raw, chunked or bool(cl), False, raw)
-    framed = chunked or bool(cl)
+        return Body(raw, chunked or has_cl, False, raw)
+    framed = chunked or has_cl
     if pass_oversize and encoding == "gzip" and _gzip_claims_over(raw, limit):
         return Body(raw, framed, False, raw, Skip("decoded_size"))
     try:
@@ -333,6 +354,8 @@ def skipped_request_start(skip: Skip, data: bytes) -> tuple[str | None, bytes]:
     if skip.reason == "chunked":
         first = b"%x\r\n" % len(data) + data + b"\r\n" if data else b""
         return "Transfer-Encoding: chunked", first + b"%x\r\n" % skip.length
+    if skip.reason == "stream_chunked":
+        return "Transfer-Encoding: chunked", b""  # passthrough: chunk lines relayed as received
     return None, data  # decoded_size: the whole body is already read
 
 
@@ -344,6 +367,8 @@ async def relay_request_rest(
         await _copy(reader, writer, skip.length, timeout)
     elif skip.reason == "chunked":
         await _copy(reader, writer, skip.length + 2, timeout)  # the open chunk and its CRLF
+        await _relay_chunked(reader, writer, timeout)
+    elif skip.reason == "stream_chunked":
         await _relay_chunked(reader, writer, timeout)
 
 

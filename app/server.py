@@ -179,14 +179,17 @@ class ProxyServer:
         mitm: tuple[str, int] | None,
     ) -> bool:
         method, target, version = req.start
+
         if method == "CONNECT" and mitm is None:
             await self._connect(target, reader, writer)
             return False
+
         if mitm is not None:
             if not target.startswith("/"):
                 raise BadRequest
             (host, port), path, tls = mitm, target, True
             authority = f"{host}:{port}"
+            inspect = True  # Man-In-The-Middle exists only for AI hosts
         else:
             # Plain proxy: absolute-form http:// only; origin-form to the proxy itself is a 400.
             url = urlsplit(target)
@@ -196,14 +199,24 @@ class ProxyServer:
             host, port = _split_authority(authority, 80)
             path = (url.path or "/") + (f"?{url.query}" if url.query else "")
             tls = False
+
+            # Inspect the AI hosts only, decided per request from the URI host (where
+            # the proxy connects), never from the Host header.
+            inspect = host in self._ai_hosts
+
         if req.values("upgrade"):
             raise http1.UpgradeNotSupported
-        limit = self._config.max_body_bytes
-        body = await http1.read_body(
-            req, reader, writer, limit, self._timeout, self._config.on_oversize == "pass"
-        )
+
+        if inspect:
+            limit = self._config.max_body_bytes
+            body = await http1.read_body(
+                req, reader, writer, limit, self._timeout, self._config.on_oversize == "pass"
+            )
+        else:
+            body = await http1.read_passthrough(req, writer, self._timeout)
+
         return await self._forward(
-            req, body, host, port, tls, path, authority, version, reader, writer
+            req, body, host, port, tls, path, authority, version, reader, writer, inspect
         )
 
     async def _forward(
@@ -218,6 +231,7 @@ class ProxyServer:
         version: str,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        inspect: bool,
     ) -> bool:
         started = time.monotonic()
         method = req.start[0]
@@ -226,7 +240,9 @@ class ProxyServer:
         counts: dict[str, int] = {}
         hints: dict[str, list[str]] = {}
         skip = body.skip
-        if skip is not None:
+        if not inspect:
+            action = "passthrough"  # non-AI host: never scanned, bytes streamed as sent (FR-25)
+        elif skip is not None:
             # Over the limit with on_oversize "pass": fail open, forward unscanned, log it.
             logs.oversize_skipped(host, skip.reason)
             action = "skipped"

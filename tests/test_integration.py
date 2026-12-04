@@ -179,7 +179,7 @@ async def test_example_non_ai_host_is_tunneled_untouched(
     proxies: ProxyHarness, mock_https: MockUpstream, pki: Pki
 ) -> None:
     # Given 127.0.0.1 not in ai_hosts
-    server = await proxies.start()
+    server = await proxies.start(ai_hosts=["localhost"])
     body = b"mail jane@example.com"
     # When a client trusting only the test CA POSTs an email over HTTPS through the proxy
     async with proxied_client(server, verify=client_context(pki.ca_cert)) as client:

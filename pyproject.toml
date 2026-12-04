@@ -23,6 +23,14 @@ packages = ["app"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "acceptance: end-to-end through the proxy, one per requirement or example (the brief)",
+    "security: one test per failure mode (FM-n): fail open, bombs, smuggling, log hygiene",
+    "protocol: timeouts, headers and Content-Type handling",
+    "unit: detectors, scanner, policy and config in isolation",
+    "perf: the event loop stays responsive during a large scan",
+    "builder: extra tests added during implementation",
+]
 
 [tool.ruff]
 line-length = 100

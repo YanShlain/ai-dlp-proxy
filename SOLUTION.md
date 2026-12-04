@@ -4,8 +4,8 @@ A local HTTP/HTTPS proxy, in Python with asyncio, that intercepts traffic to AI 
 redacts, blocks or logs email addresses and US Social Security Numbers in request bodies before
 they leave the machine.
 
-- Code: `app/` (9 small modules, about 1,250 lines)
-- Tests: `tests/`, 205 pytest tests (about 40 s)
+- Code: `app/` (9 small modules, about 1,350 lines)
+- Tests: `tests/`, 213 pytest tests (about 40 s)
 - Full specification: [`docs/design.md`](docs/design.md). Code comments and test names cite its
   IDs (FR-n requirements, FM-n failure modes).
 - SSN background: [`docs/ssn.md`](docs/ssn.md)
@@ -36,7 +36,8 @@ ai_hosts: [api.anthropic.com, api.openai.com]   # MITM only these; tunnel everyt
 policy:                                        # every type must be listed
   email: redact                                # redact | block | log
   ssn: block
-max_body_bytes: 10485760                       # decoded size; larger gets 413
+max_body_bytes: 10485760                       # decoded size
+on_oversize: pass                              # pass (default) | reject (413)
 idle_timeout_seconds: 60
 upstream_response_timeout_seconds: 600         # a model call can think for minutes
 shutdown_grace_seconds: 5
@@ -115,11 +116,26 @@ pinned to `http/1.1`, and `Upgrade` gets 501).
 `SSLContext` per host. The cache does check-and-insert with no `await` in between, so concurrent
 first requests to one host create exactly one certificate.
 
+**Decision: where the CA key lives.** In this exercise the CA private key is a file in
+`data/ca/` (`ca-key.pem`, owner-only where the OS supports it). That is simple, but anyone who
+reads the file can intercept this machine's traffic to the AI hosts. In production the key does
+not sit on disk:
+
+- It is kept in a **secrets store**: AWS Secrets Manager (access control, audit and rotation) or
+  HashiCorp Vault. For stronger protection use AWS KMS or CloudHSM, where the key never leaves the
+  hardware and the proxy asks it to sign.
+- Only the **private key** is secret. The CA certificate is public: clients need it to trust the
+  proxy, so it is distributed to them (for example by MDM) and is not stored in the vault.
+- **One CA per device, short-lived.** A company root CA, kept in the vault, signs a short-lived CA
+  for each device, so one stolen key exposes one machine for a short time.
+- The proxy gets access to the store through its own service identity, not a shared password,
+  and the CA is trusted only in the client that is inspected, never in the system store.
+
 **Body pipeline** (`app/http1.py`, `app/scan.py`).
 
 - The body is read in full and decoded (chunked, gzip, deflate). Size is counted on the decoded
-  bytes, so a gzip bomb or a chunked body that grows past `max_body_bytes` gets 413 and is never
-  forwarded.
+  bytes and checked while reading, so a gzip bomb never expands past `max_body_bytes`. What
+  happens to a body over the limit is the "Oversized bodies" decision below.
 - Body bytes change only after a redaction. A clean (or only logged) body goes upstream exactly as
   it was sent, still compressed if it came compressed. A redacted compressed body is forwarded
   decompressed, without `Content-Encoding`.
@@ -141,14 +157,35 @@ request sends zero bytes upstream. The 403 body uses an Anthropic-style error en
 Claude Code displays:
 `{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`
 
-**Fail open, but only on a crash.** If the scan code raises, the original request (its original
-body bytes) is forwarded and
-`inspection_error` is logged with the exception class name only. Everything else that cannot be
-scanned fails **closed**, because forwarding it would be a known bypass:
+**Oversized bodies: pass through (decision).** The brief says to fail open, and scanning a huge
+body is what can stall the proxy. So with `on_oversize: pass` (the default), a body over
+`max_body_bytes` is **not scanned**: it is forwarded as it is, and an `oversize_skipped` error is
+logged (host and a reason word only: `declared_length`, `chunked` or `decoded_size`). This keeps
+the proxy fast and follows the brief. `on_oversize: reject` gives the old strict behaviour (413).
+
+- *Declared length* over the limit: the proxy reads nothing, sends the head, and streams the body
+  to the upstream as it arrives. *Chunked* over the limit: what was read so far goes out as one
+  chunk and the rest is relayed chunk by chunk. *Compressed*: the original compressed bytes are
+  forwarded with their `Content-Encoding`.
+- **gzip size shortcut:** the last 4 bytes of a gzip stream are its original size, so a gzip body
+  that claims more than the limit is skipped without decompressing it. Limitation: that field is
+  only the size of the last member, modulo 2^32, and the sender controls it. It can only cause a
+  skip, never extra work, because the real decode stays capped. But it means a small body can ask
+  to skip the scan. A strict upstream decoder rejects a wrong size, so this gains little, but
+  a lenient one might not.
+- **The trade-off:** anyone who can make a body bigger than the limit bypasses the scan. That is
+  why every skip is logged as an error and production should alert on it. A better answer is not
+  to skip but to send the body to a separate scanning service (see section 6).
+- Tests: `tests/builder/test_oversize_pass.py`. The locked 413 tests run with `on_oversize:
+  reject` (set in `tests/conftest.py`), so they still check the strict mode.
+
+**Fail open on a crash, and on size.** If the scan code raises, the original request (its original
+body bytes) is forwarded and `inspection_error` is logged with the exception class name only.
+Everything else that cannot be scanned fails **closed**, because forwarding it would be a known bypass:
 
 | Case | Response |
 |---|---|
-| Body over the limit (declared, chunked or decompressed) | 413 |
+| Body over the limit | forwarded unscanned (`on_oversize: pass`, default) or 413 (`reject`) |
 | Unknown `Content-Encoding` (for example `br`) | 415 |
 | JSON that cannot be fully inspected (too deep, not re-encodable, non-UTF-8 charset) | 400 |
 | Repeated or comma-joined `Content-Type` | 400 |
@@ -161,6 +198,23 @@ fail-open forward.
 **Not blocking the event loop.** Bodies of 64 KiB or more are scanned in `asyncio.to_thread`. Both
 regexes are linear-time (ASCII classes, anchoring lookbehinds, no nested quantifiers). A test
 checks that a small request is answered in under 1 s while a 5 MiB body is being scanned.
+
+**Decision: two lanes for scanning (design, not built yet).** `asyncio.to_thread` does not fully
+protect the event loop, because `re` holds the GIL: in my measurement a hostile 10 MiB body froze
+the proxy for about 1.3 s. The fix I would build is to split traffic by size:
+
+- **Fast lane:** normal small bodies are scanned inside the proxy, as now.
+- **Slow lane:** a body over a size threshold (starting point: the current 64 KiB offload size,
+  to be set from a latency benchmark, not guessed) is scanned in a **separate process**: a Python
+  `ProcessPoolExecutor` first, and later a worker service that scales on its own. That process has
+  its own memory and its own GIL, so a slow or crashing scan cannot freeze or kill the proxy.
+- **Costs:** the body is copied to the other process, so use it only above the threshold. Give the
+  slow lane its own timeout and limit on running scans. If it times out, the choice between fail
+  open and fail closed is the same one as for oversized bodies, and it is logged.
+
+Why not now: it adds a pool to start, stop and size, and the brief asks for clean code over
+features. The in-process thread is enough for the brief's multi-MB bodies, and the limit is listed
+in section 4.
 
 **Logging** (`app/logs.py`). One JSON line per request: host, method, action, counts per type, at
 most 3 masked hints (`j***@example.com`, `***-**-6789`), status and duration. No path, query,
@@ -206,13 +260,44 @@ excluded, so `1123-45-67890` and parts of longer dashed IDs do not match.
 **Where detection runs:** on decoded JSON strings, so `jane@example.com` is caught. JSON keys
 are scanned as well as values. Request bodies only: URLs, headers and responses are not scanned.
 
+## Trade-offs: simplicity first
+
+**Decision: keep everything in memory, in one process.** For the sake of simplicity the proxy
+reads a whole request body into memory, scans it, redacts it, and sends it on with the right
+`Content-Length`. One asyncio process does everything. If the work grows, the scan can be moved
+to a sub-process or a worker later (see "Decision: two lanes for scanning" in section 2).
+
+- **Why this is simpler.** A secret can never be split across two pieces, because the scanner
+  always sees the whole body. Redaction changes the size, and the length is set once at the end.
+  JSON is parsed once and stays valid. There are no queues, no shared state and no second process
+  to start, stop or restart.
+- **What it costs.** Memory is one body per request (up to 10 MiB, plus the JSON parse), and a big
+  scan can hold up the event loop because `re` holds the GIL. Oversized bodies are not scanned at
+  all (`on_oversize: pass`).
+- **Why that is acceptable here.** The brief asks for clean, correct code over every feature,
+  and its example bodies are small. The limit is set in config, every skip is logged as an error,
+  and the memory cap is `max_body_bytes`.
+- **How it moves later.** The scan is one function, `inspect_body(body, content_type, redact)`,
+  that takes bytes and returns bytes, counts and hints. It has no connection state, so it can be
+  called in a process pool or a worker service without changing the proxy around it.
+
+**Other simple choices:** plain asyncio streams with my own HTTP/1.1 parser instead of a proxy
+framework; HTTP/1.1 only; one upstream connection per request; one in-memory certificate cache.
+Each is listed in section 4 with what I would do in production.
+
 ## 4. Known limitations
 
 - **HTTP/1.1 only.** No HTTP/2, no WebSocket (`Upgrade` gets 501), no pipelining.
 - **Request bodies only.** URL, query string, headers and responses are not inspected.
 - **Whole-body buffering.** Up to 10 MiB per request in memory, and a JSON parse costs several
-  times that. 100 hostile maximum-size requests could need over 1 GB. A legitimate prompt over
-  the limit gets 413.
+  times that. 100 hostile maximum-size requests could need over 1 GB. A body over the limit is
+  not buffered: it is streamed through unscanned (or gets 413 with `on_oversize: reject`).
+- **Oversized bodies are not inspected.** With the default `pass`, a body over the limit leaves
+  with any email or SSN inside it. This is the accepted cost of failing open and is logged.
+- **A hostile body can still freeze the loop.** The regexes are linear, but `re` holds the GIL,
+  so one scan of a body just under the limit (for example `a@a.a.a.…`, 10 MiB) blocked the event
+  loop for about 1.3 s in my measurement, even in `asyncio.to_thread`. A lower limit or a process
+  pool (section 6) is the fix.
 - **Sniffing gaps:** JSON with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled
   as text is text-scanned, so an escaped `@` inside it passes.
 - **Host matching is exact.** A new AI vendor subdomain is tunneled unscanned until it is added to
@@ -249,28 +334,66 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 
 ## 6. Taking it to production
 
+**What breaks first: memory.** The proxy holds each request body in memory (see "Trade-offs"), so
+at the scale of thousands of developers it runs out of memory before it runs out of anything
+else. The first three steps, in order:
+
+1. **Scale out.** Run many instances behind a load balancer, with a rate limit per user and a cap
+   on the bytes of bodies in flight per instance. When an instance is full it answers `503 try
+   again` instead of crashing.
+2. **Run it as a container** (one image, a health check on `/healthz`, memory limits, autoscaling
+   on memory and request wait time) so instances can be added and replaced automatically.
+3. **Make sure all traffic goes through it.** Layers: DNS that points the AI hostnames at the
+   proxy, a firewall rule that blocks AI traffic that does not come through the proxy, and an
+   agent at the OS level on the device (next bullet).
+
+Then, for large bodies, the **two-lane design** (section 2): big bodies are handled separately
+from normal small ones, so one big upload cannot slow everyone else.
+
+The rest of the list:
+
 - **Traffic capture:** a system proxy alone is easy to bypass. A real endpoint agent captures
   traffic at the OS level (a WFP driver on Windows, a Network Extension on macOS) and maps
   connections to processes.
 - **Protocols:** HTTP/2 (most AI web apps use it) and WebSocket.
-- **Streaming scan** with an overlap window instead of full buffering, and a global in-flight
-  byte budget that answers 503 under memory pressure.
-- **CPU:** a process pool for large scans (`re` and `json` hold the GIL), and an upstream
-  connection pool per host.
+- **Streaming scan** with an overlap window instead of full buffering (the overlap must be at
+  least as long as the longest match), and a global in-flight byte budget that answers 503 under
+  memory pressure. Oversized bodies would go to a **separate scanner service** (a worker pod with
+  a queue, a timeout and its own fail-open or fail-closed choice) instead of being skipped.
+- **CPU:** the two-lane design from section 2: big scans go to a separate process or worker
+  service (`re` and `json` hold the GIL), and an upstream connection pool per host.
 - **Policy and detectors** delivered and updated centrally, with per-app and per-user rules.
   More detectors (cards, keys and tokens, source code) and context scoring.
 - **CA lifecycle:** per-device CA in the OS key store (non-exportable key), rotation, and
   installation by MDM.
-- **Observability:** metrics (requests, actions, inspection errors, latency), an alert on any
-  `inspection_error` (fail open means a crashing scanner silently forwards everything), and
-  shipping log lines to a SIEM.
+- **Observability (how I would know it works):** metrics for requests, actions, latency (p50 and
+  p99 per body size), memory use, and event-loop lag. Alerts on any `inspection_error` (fail open
+  means a crashing scanner silently forwards everything), on a rising count of `oversize_skipped`
+  (someone may be dodging the scan on purpose), and on memory or wait time near the limit. Log
+  lines go to a SIEM. They already hold type, count, host and a masked hint, never a value.
+- **Ownership:** a security team owns the host list, the policy and the detectors and changes
+  them centrally. Developers cannot change them. The platform team owns the deployment and the
+  alerts.
 - **Health check:** an endpoint answered by the proxy itself on its own port, for the service
   watchdog and MDM checks.
 - **Packaging:** a signed service with auto-update, a watchdog and a tamper-resistant config.
 
 ## 7. Tests
 
-`uv run pytest -q` runs 205 tests:
+`uv run pytest -q` runs 213 tests:
+
+The tests are grouped with pytest markers, so one group runs on its own:
+
+| Marker | Tests | What it is |
+|---|---|---|
+| `acceptance` | 25 | End to end through the proxy: the brief's examples and edge cases. **These prove the brief.** Run `uv run pytest -m acceptance` |
+| `security` | 18 | One test per failure mode (FM-n): fail open, gzip bomb, smuggling, no values in logs, shutdown |
+| `protocol` | 18 | Tunnel idle rule, kept headers, response timeout |
+| `unit` | 122 | Detectors, scanner, policy, config and Content-Type sniffing in isolation |
+| `perf` | 1 | The event loop stays responsive during a 5 MiB scan |
+| `builder` | 29 | Extra tests added during implementation |
+
+The markers are set by file in `tests/conftest.py`, so the locked test files are untouched.
 
 | File | What it covers |
 |---|---|
@@ -281,7 +404,7 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 | `test_timeouts_and_headers.py` | Tunnel idle rule, kept headers, response timeout |
 | `test_risks.py` | One test per failure mode (FM-1 to FM-21): fail open, gzip bomb, smuggling, no values in logs, 502 on upstream TLS failure, graceful shutdown, ... |
 | `test_perf.py` | The event loop stays responsive during a 5 MiB scan |
-| `tests/builder/` | Internal tests added during implementation (Ctrl+C, failure paths, upstream) |
+| `tests/builder/` | Internal tests added during implementation (Ctrl+C, failure paths, upstream, oversized bodies) |
 
 The mock upstreams and a throwaway test CA are created in `tests/conftest.py`. No network access
 is needed.

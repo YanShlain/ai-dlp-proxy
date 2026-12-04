@@ -199,8 +199,12 @@ class ProxyServer:
         if req.values("upgrade"):
             raise http1.UpgradeNotSupported
         limit = self._config.max_body_bytes
-        body = await http1.read_body(req, reader, writer, limit, self._timeout)
-        return await self._forward(req, body, host, port, tls, path, authority, version, writer)
+        body = await http1.read_body(
+            req, reader, writer, limit, self._timeout, self._config.on_oversize == "pass"
+        )
+        return await self._forward(
+            req, body, host, port, tls, path, authority, version, reader, writer
+        )
 
     async def _forward(
         self,
@@ -212,6 +216,7 @@ class ProxyServer:
         path: str,
         authority: str,
         version: str,
+        reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> bool:
         started = time.monotonic()
@@ -220,7 +225,12 @@ class ProxyServer:
         action: str = "allow"
         counts: dict[str, int] = {}
         hints: dict[str, list[str]] = {}
-        if data:
+        skip = body.skip
+        if skip is not None:
+            # Over the limit with on_oversize "pass": fail open, forward unscanned, log it.
+            logs.oversize_skipped(host, skip.reason)
+            action = "skipped"
+        elif data:
             try:
                 # scan.inspect_body is looked up at call time (tests monkeypatch it).
                 if len(data) >= OFFLOAD_BYTES:
@@ -253,7 +263,10 @@ class ProxyServer:
             log(403)
             return False
 
-        head = http1.upstream_head(req, path, authority, body, data)
+        framing: str | None = None
+        if skip is not None:
+            framing, data = http1.skipped_request_start(skip, data)
+        head = http1.upstream_head(req, path, authority, body, data, framing)
         up_writer: asyncio.StreamWriter | None = None
         try:
             try:
@@ -267,6 +280,8 @@ class ProxyServer:
                     )
                     up_writer.write(head + data)
                     await up_writer.drain()
+                if skip is not None:  # the rest of an unread body, piece by piece
+                    await http1.relay_request_rest(skip, reader, up_writer, self._timeout)
                 # The model may think for minutes before the head: its own, longer timeout.
                 wait = self._config.upstream_response_timeout_seconds
                 resp = await http1.read_response_head(up_reader, wait)

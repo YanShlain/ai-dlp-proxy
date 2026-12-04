@@ -235,9 +235,13 @@ class ProxyServer:
             except ProxyError:
                 raise  # JSON that cannot be fully redacted is a 400, never fail-open
             except Exception as exc:
-                # Fail open (FR-13): forward the original, fully decoded body.
+                # Fail open (FR-13): forward the original body.
                 logs.inspection_error(host, exc)
                 data, action = body.data, "allow"
+            if data is body.data:
+                # Unchanged by the scan, or fail-open: forward the original bytes, still
+                # compressed if they came compressed. Bytes change only after a redaction.
+                data = body.raw
 
         def log(status: int) -> None:
             duration = int((time.monotonic() - started) * 1000)

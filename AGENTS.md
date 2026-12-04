@@ -4,10 +4,11 @@
 
 Purpose: a local HTTP/HTTPS proxy that intercepts traffic to AI services and redacts, blocks or
 logs email addresses and US SSNs in request bodies before they leave the machine.
-Design: `docs/ai-dlp-proxy/design.md`. Work plan: `docs/ai-dlp-proxy/workplan.md`.
-Walkthrough (decisions, scale limits, follow-up answers): `docs/ai-dlp-proxy/walkthrough.md`.
-Status: version 3 (change request `docs/ai-dlp-proxy/feedback-3.md`) round 1: gate PASS, review
-PASS, 206 tests (183 from versions 1 and 2 plus `tests/test_timeouts_and_headers.py`, FM-22..FM-27).
+Design: `docs/design.md`. Decisions, limitations and how to run it: `SOLUTION.md`.
+Brief: `docs/ORIGINAL_REQUIREMENTS.md`, `docs/OPTIONAL_REQUIREMENTS.md`.
+Status: version 3 (tunnel idle rule, Host and Content-Type kept, response timeout): gate PASS, review
+PASS. Now 205 tests: after v3 the ASGI gate shim and `tests/test_shim.py` were removed, and
+body bytes change only after a redaction (`tests/builder/test_internal_original_bytes.py`).
 It records three changes made by hand: a raw tunnel closes only when both directions are idle
 (FR-22, `app/server.py`), `Connection` cannot remove Host or Content-Type upstream (FR-23,
 `app/http1.py`), and the config key `upstream_response_timeout_seconds` (default 600, above 0)
@@ -17,8 +18,7 @@ deliberate blind catches. Keep it: `uv run ruff check .` needs it (no inline `# 
 Version 2 (FR-20, FR-21) made a body that starts with `{`/`[` and parses JSON-scanned whatever the
 Content-Type says, and gave a repeated or comma-joined Content-Type a 400. Known residual: JSON
 with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled as text is text-scanned, so
-an escaped `@` passes (see walkthrough).
-Version 1 documents are in `docs/ai-dlp-proxy/history/v1/`, version 2 in `history/v2/`.
+an escaped `@` passes (see `SOLUTION.md`, Known limitations).
 
 ### Stack
 
@@ -30,11 +30,12 @@ CA files under `data/ca`). Runs locally; no Docker.
 
 ```
 pyproject.toml  uv.lock  config.yaml
-app/        main.py (CLI + gate shim), config.py, detectors.py, scan.py, policy.py,
+app/        main.py (CLI), config.py, detectors.py, scan.py, policy.py,
             http1.py, mitm.py, server.py, logs.py
 tests/      locked acceptance and risk tests; tests/builder/ for builder-owned extras
 scripts/    claude-via-proxy.ps1, claude-via-proxy.sh (Claude Code demo)
-docs/       ssn.md, ai-dlp-proxy/ (factory documents)
+docs/       design.md, ssn.md, ORIGINAL_REQUIREMENTS.md, OPTIONAL_REQUIREMENTS.md, demo screenshots
+.claude/    code-factory skill, its role agents (cf-*.md) and the karpathy-guidelines skill
 ```
 
 ### Commands

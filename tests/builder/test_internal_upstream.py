@@ -104,7 +104,7 @@ def test_internal_connection_cannot_drop_host_or_content_type() -> None:
         ],
     )
     # When the upstream head is built
-    head = upstream_head(req, "/v1", "api.example.com:443", Body(b"{}", True, False), b"{}")
+    head = upstream_head(req, "/v1", "api.example.com:443", Body(b"{}", True, False, b"{}"), b"{}")
     lines = head.decode("latin-1").split("\r\n")
     # Then Host and Content-Type survive, and a real hop-by-hop header is still dropped
     assert "Host: api.example.com" in lines

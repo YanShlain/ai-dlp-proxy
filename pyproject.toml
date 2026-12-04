@@ -43,5 +43,4 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "ruff>=0.17.6",
     "types-pyyaml>=6.0.12.20261122",
-    "uvicorn>=0.55.0",
 ]

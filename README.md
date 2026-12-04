@@ -31,7 +31,7 @@ curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
 ## Tests
 
 ```
-uv run pytest -q                 # 206 tests, about 40 s
+uv run pytest -q                 # 205 tests, about 40 s
 uv run ruff check .
 uv run mypy --strict app tests
 ```

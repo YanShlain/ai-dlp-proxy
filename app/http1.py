@@ -158,6 +158,7 @@ class Body:
     data: bytes
     framed: bool  # the request declared a body (Content-Length or chunked)
     decoded: bool  # a Content-Encoding was removed
+    raw: bytes  # as received after de-chunking, before decompression (`data` when not decoded)
 
 
 async def read_body(
@@ -205,8 +206,8 @@ async def read_body(
     except (asyncio.LimitOverrunError, ValueError):
         raise BadRequest from None
     if encoding == "identity" or not raw:
-        return Body(raw, chunked or bool(cl), False)
-    return Body(_decode(raw, _DECODERS[encoding], limit), True, True)
+        return Body(raw, chunked or bool(cl), False, raw)
+    return Body(_decode(raw, _DECODERS[encoding], limit), True, True, raw)
 
 
 async def _read_exact(reader: asyncio.StreamReader, n: int, timeout: float) -> bytes:
@@ -259,8 +260,8 @@ def _decode(raw: bytes, wbits: int, limit: int) -> bytes:
 def upstream_head(req: Message, path: str, authority: str, body: Body, data: bytes) -> bytes:
     """Upstream request head built from the final body bytes (FR-9, FM-15)."""
     drop = HOP_BY_HOP | (req.tokens("connection") - _KEEP) | {"content-length"}
-    if body.decoded:
-        drop |= {"content-encoding"}
+    if body.decoded and data is not body.raw:
+        drop |= {"content-encoding"}  # the decoded (redacted) bytes are sent
     lines = [f"{req.start[0]} {path} HTTP/1.1"]
     if req.get("host") is None:
         lines.append(f"Host: {authority}")

@@ -58,10 +58,8 @@ Choices that the requirements leave open. None changes the scope.
 - A1 Package folder is `app/`, not `src/dlp_proxy/`. The factory gate for a new Python service
   requires `app/main.py` and type-checks `app` and `tests`. Module split is the plan's, except
   `logging.py` becomes `logs.py` so it never shadows the standard library module.
-- A2 Gate shim. The gate starts `uvicorn app.main:app` and calls `GET /healthz` and
-  `GET /openapi.json`. `app/main.py` therefore also exposes `app`, a framework-free ASGI callable
-  of about 30 lines that answers those two paths. It does not start the proxy and has no other
-  role. `uvicorn` is a dev dependency only. The proxy itself has no health endpoint (NFR-8).
+- A2 Gate shim: removed after v3. It was an ASGI callable used only by the build gate's smoke
+  boot, never served by the proxy. The proxy has no health endpoint (NFR-8).
 - A3 Tests drive the proxy in-process through `ProxyServer` (see API Contract) so they can
   monkeypatch the scanner, read logs with `caplog`, and inject a test CA for the upstream TLS
   check (`upstream_ssl`). The CLI is a thin wrapper around the same class.
@@ -140,7 +138,6 @@ One service, `proxy` (python), at the workspace root.
 | Part | Path | Responsibility |
 |---|---|---|
 | CLI | `app/main.py` (`main`) | `dlp-proxy --config PATH`: load the config (exit 2 on error), start the proxy, stop cleanly on Ctrl+C (exit 0). `--print-ca-path` prints the CA PEM path and exits 0 (FR-4, FR-15, FR-18). |
-| Gate shim | `app/main.py` (`app`) | ASGI callable that answers only `GET /healthz` and `GET /openapi.json` (A2). |
 | Config | `app/config.py` | YAML through `yaml.safe_load`, then a pydantic model with `extra="forbid"`. Every type listed (FR-10, NFR-6). v3: `upstream_response_timeout_seconds` (FR-24). |
 | Detectors | `app/detectors.py` | `find_emails`, `find_ssns`. Each returns `list[Match]` with type, offsets and value (FR-5, FR-6). |
 | Body scan | `app/scan.py` | Picks JSON (declared media type, or sniffed `{`/`[` per FR-20) or text, scans and redacts, and gives counts plus masked hints (FR-8, FR-11, FR-12, FR-20). |
@@ -553,7 +550,9 @@ so tests can monkeypatch `app.scan.inspect_body`. `upstream_ssl=None` means
   `Upgrade`, `Expect`) plus every header the client's `Connection` lists (case-insensitive),
   except `Host` and `Content-Type`, which are never removed this way (v3, FR-23:
   `drop = HOP_BY_HOP | (connection tokens − {"host", "content-type"}) | {"content-length"}`);
-  `Content-Encoding` removed when it was decoded; one `Content-Length` set to the body sent
+  body bytes change only after a redaction: an unchanged (or fail-open) body is sent as received,
+  with its `Content-Encoding`; a redacted body is sent decoded, without `Content-Encoding`. One
+  `Content-Length` set to the body sent
   (omitted for a bodyless GET or HEAD that had none). The single `Content-Type` is forwarded
   unchanged, also when the body was sniffed and re-encoded as JSON.
 - Response relay: the response head (and each interim 1xx head) is awaited with
@@ -593,12 +592,6 @@ a correct `Content-Length` and `Connection: close` (A6):
 
 CONNECT: `CONNECT host:port HTTP/1.1` gets `HTTP/1.1 200 Connection Established`. For an AI host
 this is sent at once and the TLS server handshake follows. For any other host see Raw tunnel.
-
-### Gate shim (A2)
-
-`GET /healthz` gets 200 `{"status":"ok"}`. `GET /openapi.json` gets 200 with a minimal OpenAPI
-3.0 document that lists only `/healthz`. Any other path gets 404 with the error envelope
-(`not_found`). Lifespan messages get the standard `startup.complete` and `shutdown.complete`.
 
 ### Log lines (FR-12, NFR-8)
 
@@ -902,5 +895,4 @@ Claude Code demo (FR-18), TLS verification left on:
   to `[REDACTED_EMAIL]` / `[REDACTED_SSN]`, and the proxy log shows `"action":"redact"`.
 
 Gate: it runs `uv sync`, ruff (`--select E,F,W,B,UP,SIM`), `mypy --strict app tests` and pytest.
-It then boots the shim with `uv run uvicorn app.main:app` and checks `GET /healthz` and the
-contract fuzz on `/openapi.json` (A2).
+(Its smoke boot of the A2 shim was removed after v3.)

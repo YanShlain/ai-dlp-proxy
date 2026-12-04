@@ -4,8 +4,8 @@ A local HTTP/HTTPS proxy, in Python with asyncio, that intercepts traffic to AI 
 redacts, blocks or logs email addresses and US Social Security Numbers in request bodies before
 they leave the machine.
 
-- Code: `app/` (9 small modules, about 1,300 lines)
-- Tests: `tests/`, 206 pytest tests (about 40 s)
+- Code: `app/` (9 small modules, about 1,250 lines)
+- Tests: `tests/`, 205 pytest tests (about 40 s)
 - Full specification: [`docs/design.md`](docs/design.md). Code comments and test names cite its
   IDs (FR-n requirements, FM-n failure modes).
 - SSN background: [`docs/ssn.md`](docs/ssn.md)
@@ -92,6 +92,10 @@ Prompt: `My email is jane.doe@example.com and my SSN is 123-45-6789`
 
 ## 2. Design choices
 
+**Kept simple on purpose.** It runs as a local CLI, with no Docker or service packaging (not
+required by the brief). It binds to loopback (`127.0.0.1`) by default, so only local clients can
+use it. The config is read with `yaml.safe_load`, so the file cannot run code.
+
 **Plain asyncio streams, no proxy framework.** One task per client connection. I own the HTTP/1.1
 parsing (`app/http1.py`), so framing and the "nothing unscanned leaves" rule are fully in my
 hands. The cost is a parser to maintain, and HTTP/2 and WebSocket are not supported (ALPN is
@@ -115,12 +119,19 @@ first requests to one host create exactly one certificate.
 
 - The body is read in full and decoded (chunked, gzip, deflate). Size is counted on the decoded
   bytes, so a gzip bomb or a chunked body that grows past `max_body_bytes` gets 413 and is never
-  forwarded. A compressed body is forwarded decompressed, without `Content-Encoding`.
+  forwarded.
+- Body bytes change only after a redaction. A clean (or only logged) body goes upstream exactly as
+  it was sent, still compressed if it came compressed. A redacted compressed body is forwarded
+  decompressed, without `Content-Encoding`.
 - JSON or text: a body is scanned as JSON when declared `application/json` or `+json`, **or**
   when it starts with `{` or `[` and parses, whatever the `Content-Type` says. Otherwise a label
   of `text/plain` would hide an escaped `@` from the text scan.
 - JSON is scanned on decoded keys and string values, then re-serialized, so the result is always
   valid JSON. Text is scanned as UTF-8 (`surrogateescape`, so non-UTF-8 bytes survive unchanged).
+- JSON that `json.loads` would reject is still JSON-scanned where possible, because the text scan
+  misses escaped values: a UTF-8 BOM is stripped, and `NaN`/`Infinity` are parsed. If such a body
+  needs a redaction that can't be written back as valid JSON, it gets 400. JSON declared in another
+  charset (e.g. UTF-16) gets 400.
 - `Content-Length` is computed from the final bytes in one function (`upstream_head`), so it is
   correct after a redaction. A chunked request is forwarded with a correct `Content-Length`.
 
@@ -130,7 +141,8 @@ request sends zero bytes upstream. The 403 body uses an Anthropic-style error en
 Claude Code displays:
 `{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`
 
-**Fail open, but only on a crash.** If the scan code raises, the original request is forwarded and
+**Fail open, but only on a crash.** If the scan code raises, the original request (its original
+body bytes) is forwarded and
 `inspection_error` is logged with the exception class name only. Everything else that cannot be
 scanned fails **closed**, because forwarding it would be a known bypass:
 
@@ -186,6 +198,9 @@ excluded, so `1123-45-67890` and parts of longer dashed IDs do not match.
 - Lower false positives than "any 9 digits", but `123456789` and `123 45 6789` pass. Matching
   those would flag phone numbers, order IDs and timestamps all day. In production I'd add them
   only with context (a nearby "SSN" or "social security" keyword).
+- Numbers that are never issued are ignored and pass through: area `000`, `666` or `9xx`, group
+  `00`, serial `0000`. That includes the SSA's advertising numbers (`987-65-4320` to `4329`) and
+  ITINs (`9xx-xx-xxxx`, tax IDs in the same format). I chose precision over recall for these.
 - A format check cannot tell whether a number was ever issued.
 
 **Where detection runs:** on decoded JSON strings, so `jane@example.com` is caught. JSON keys
@@ -209,6 +224,10 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
   says the login is fine and how to recover. In production I'd rather redact the old turn and
   block only the new one, or use a status code that the client doesn't read as an auth error.
 - **Cert-pinned clients** fail the MITM handshake. There is no automatic fallback to a tunnel.
+- **SSN numbers that are never issued pass through**, including 9xx numbers such as ITINs (see §3).
+- **Email TLDs are ASCII letters only**, so punycode TLDs (`xn--p1ai`) are missed.
+- **JSON key collisions.** Keys are scanned and redacted too. If a redaction makes two keys in one
+  object equal (`{"a@x.io":1,"b@x.io":2}`), the rebuilt object keeps only the later value.
 - **Masked hints** reveal the first character of the local part (`a***@x.io`).
 - **Long head wait.** The 600 s wait for a response head does not notice a client that has already
   disconnected, so that socket is held until the head arrives or the timeout passes.
@@ -245,11 +264,13 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 - **Observability:** metrics (requests, actions, inspection errors, latency), an alert on any
   `inspection_error` (fail open means a crashing scanner silently forwards everything), and
   shipping log lines to a SIEM.
+- **Health check:** an endpoint answered by the proxy itself on its own port, for the service
+  watchdog and MDM checks.
 - **Packaging:** a signed service with auto-update, a watchdog and a tamper-resistant config.
 
 ## 7. Tests
 
-`uv run pytest -q` runs 206 tests:
+`uv run pytest -q` runs 205 tests:
 
 | File | What it covers |
 |---|---|
@@ -265,13 +286,12 @@ are scanned as well as values. Request bodies only: URLs, headers and responses 
 The mock upstreams and a throwaway test CA are created in `tests/conftest.py`. No network access
 is needed.
 
-`app/main.py` also exposes a tiny ASGI app (`/healthz`, `/openapi.json`). My build pipeline used
-it for a smoke boot check. It is not part of the proxy path.
-
 ## 8. How I worked and time spent
 
 Everything here was built with Claude Code, driven by **code-factory**, a Claude Code skill I
-built for this kind of task. It is not part of this repo, so here is how it works.
+built for this kind of task. It is included in this repo: the skill is in
+`.claude/skills/code-factory/` and its role agents are in `.claude/agents/cf-*.md`. Here is how it
+works.
 
 ### The code-factory concept
 
@@ -297,8 +317,7 @@ brief -> intake -> [I approve the plan] -> spec -> tests -> build -> gate -> rev
 5. **Builder** implements the code until the locked tests pass. Its own extra tests go in
    `tests/builder/`.
 6. **Gate:** a deterministic script, not an AI. It runs `uv sync`, ruff, `mypy --strict` and
-   pytest, then a smoke boot and a contract fuzz (the reason for the small ASGI app in
-   `app/main.py`), and checks the test lock. A failure sends the job back to the builder with the
+   pytest, then a smoke boot and a contract fuzz, and checks the test lock. A failure sends the job back to the builder with the
    output.
 7. **Reviewer:** an independent agent that looks for correctness and concurrency bugs, trust
    boundary and protocol issues, test gaming and bloat. It lists the critical logic I must audit
@@ -318,7 +337,24 @@ my approval, new locked tests, gate, review. This repo went through three versio
 
 In this repo you can see it in the locked acceptance and risk tests (`tests/`, one FM test per
 failure mode), the builder tests (`tests/builder/`), and the IDs in `docs/design.md`. The
-factory's working files (agent prompts, round reports) are left out of the repo.
+factory itself (skill, agent prompts, gate scripts) is in `.claude/`. Only its per-job working
+files (round reports, older document versions) are left out of the repo.
+
+### Where I overruled or corrected the AI
+
+- **v2, a gap the reviewer found:** JSON sent as `text/plain` was text-scanned, so an escaped
+  `@` (`\u0040`) passed. The reviewer offered two fixes (sniff JSON by content, reject a repeated
+  Content-Type). I took both, because each closes a different bypass.
+- **v3, bugs I found myself and fixed by hand:**
+  - A raw tunnel was closed when one direction went quiet, even while the other was still
+    sending. Now it closes only when both directions are idle.
+  - A client could list `Content-Type` in `Connection` and have it stripped, so the upstream
+    would read the body differently from how it was scanned. Host and Content-Type are now kept.
+  - The 60 s idle timeout also limited the wait for the model's answer. A model can think for
+    minutes, so the wait for the response head got its own 600 s timeout.
+- **The 403 message:** the demo showed that Claude Code reads a 403 as a login problem and
+  resends the blocked prompt with every turn. I rewrote the message to say the login is fine and
+  to clear the conversation.
 
 **My part:** answering intake's questions, approving the plans, deciding on the reviewer's
 findings, writing the v3 fixes, and reviewing the code and the critical logic the reviewer flagged.

@@ -555,7 +555,7 @@ is needed.
 
 ## 8. How I worked and time spent
 
-**Time spent:** about 2 to 3 hours of my own time, over one day (3 December 2026).
+**Time spent:** about a little bit more than 4 hours of my own time, over a few days.
 
 Everything here was built with Claude Code, driven by **code-factory**, a Claude Code skill I
 built for this kind of task. It is included in this repo: the skill is in

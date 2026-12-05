@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import ssl
 import time
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from app import http1, logs, scan
@@ -46,6 +47,17 @@ def _split_authority(authority: str, default_port: int | None) -> tuple[str, int
     if not host or not 1 <= port <= 65535 or "@" in host:
         raise BadRequest
     return host, port
+
+
+@dataclass(frozen=True)
+class _Target:
+    """Where a request goes upstream."""
+
+    host: str
+    port: int
+    tls: bool
+    path: str
+    authority: str
 
 
 class ProxyServer:
@@ -190,22 +202,21 @@ class ProxyServer:
         if mitm is not None:
             if not target.startswith("/"):
                 raise BadRequest
-            (host, port), path, tls = mitm, target, True
-            authority = f"{host}:{port}"
+            host, port = mitm
+            to = _Target(host, port, True, target, f"{host}:{port}")
             inspect = True  # Man-In-The-Middle exists only for AI hosts
         else:
             # Plain proxy: absolute-form http:// only; origin-form to the proxy itself is a 400.
             url = urlsplit(target)
             if url.scheme.lower() != "http" or not url.netloc or "@" in url.netloc:
                 raise BadRequest
-            authority = url.netloc
-            host, port = _split_authority(authority, 80)
+            host, port = _split_authority(url.netloc, 80)
             path = (url.path or "/") + (f"?{url.query}" if url.query else "")
-            tls = False
+            to = _Target(host, port, False, path, url.netloc)
 
             # Inspect the AI hosts only, decided per request from the URI host (where
             # the proxy connects), never from the Host header.
-            inspect = host in self._ai_hosts
+            inspect = to.host in self._ai_hosts
 
         if req.values("upgrade"):
             raise http1.UpgradeNotSupported
@@ -218,25 +229,20 @@ class ProxyServer:
         else:
             body = await http1.read_passthrough(req, writer, self._timeout)
 
-        return await self._forward(
-            req, body, host, port, tls, path, authority, version, reader, writer, inspect
-        )
+        return await self._forward(req, body, to, version, reader, writer, inspect)
 
     async def _forward(
         self,
         req: Message,
         body: http1.Body,
-        host: str,
-        port: int,
-        tls: bool,
-        path: str,
-        authority: str,
+        to: _Target,
         version: str,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         inspect: bool,
     ) -> bool:
         started = time.monotonic()
+        host = to.host
         method = req.start[0]
         data = body.data
         action: str = "allow"
@@ -291,16 +297,16 @@ class ProxyServer:
         framing: str | None = None
         if skip is not None:
             framing, data = http1.skipped_request_start(skip, data)
-        head = http1.upstream_head(req, path, authority, body, data, framing)
+        head = http1.upstream_head(req, to.path, to.authority, body, data, framing)
         up_writer: asyncio.StreamWriter | None = None
         try:
             try:
                 async with asyncio.timeout(self._timeout):
                     up_reader, up_writer = await asyncio.open_connection(
                         host,
-                        port,
-                        ssl=self._upstream_ssl if tls else None,
-                        server_hostname=host if tls else None,
+                        to.port,
+                        ssl=self._upstream_ssl if to.tls else None,
+                        server_hostname=host if to.tls else None,
                         limit=UPSTREAM_READ_LIMIT,
                     )
                     up_writer.write(head + data)

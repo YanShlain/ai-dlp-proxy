@@ -421,7 +421,22 @@ excluded, so `1123-45-67890` and parts of longer dashed IDs do not match.
 | Response inspection | Not built: relay the response through the same scan. For SSE, scan each `data:` event with a small overlap buffer |
 | Another detector | Not built: one function plus one entry in `DETECTORS`. Credit cards with a Luhn check would be next |
 | Tunnel fallback for cert-pinned hosts | Not built: on a client TLS alert during the MITM handshake, remember the host for a while and tunnel the next `CONNECT` to it (and log that) |
-| Latency benchmark | Not built: a pytest-benchmark or `hey`/`wrk` run through the proxy against the mock, reporting p50/p99 overhead per body size |
+| Latency benchmark | **Done**: `uv run python -m scripts.bench` (numbers below) |
+
+Latency numbers: 200 small JSON requests (301 bytes) over plain HTTP to the local mock upstream,
+sent directly and through the proxy, with the host in `ai_hosts` so the body is scanned. Machine:
+AMD Ryzen 7 7735HS (16 threads), Windows 11, Python 3.12.
+
+| Case | p50 | p99 |
+|---|---|---|
+| Direct to the mock | 4.39 ms | 6.99 ms |
+| Through the proxy | 5.62 ms | 7.14 ms |
+| One 5 MiB body, direct | 21.3 ms | |
+| One 5 MiB body, through the proxy | 225.7 ms | |
+
+The proxy adds about 1.2 ms at p50 for a small request. The 5 MiB body is one run, not a
+percentile. Its extra cost comes from reading the whole body, decoding it, parsing the JSON and
+scanning it in a worker thread, and it is a single sample, so treat it as a rough size only.
 
 ## 6. Taking it to production
 

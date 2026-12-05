@@ -1,2 +1,5 @@
 # Shell scripts must keep LF endings or bash fails on Windows checkouts.
 *.sh text eol=lf
+
+# Markdown docs are written with LF; keep them LF so Git does not warn on Windows.
+*.md text eol=lf

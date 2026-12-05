@@ -35,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.print_ca_path:
             print(CertAuthority.load_or_create(config.ca_dir).cert_path)
             return 0
+
         logging.basicConfig(level=logging.INFO, format="%(message)s")
         asyncio.run(_run(config))
     except ConfigError as exc:

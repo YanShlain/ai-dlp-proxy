@@ -13,13 +13,16 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 _EMAIL = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@"
-    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?![A-Za-z0-9-])"
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?![A-Za-z0-9])"
 )
-# Area not 000, 666 or 9xx; group not 00; serial not 0000; no digit neighbours.
-_SSN = re.compile(
+# Loose: any AAA-GG-SSSS with no digit neighbours (the brief's format).
+_SSN_LOOSE = re.compile(r"(?<![0-9])(?<![0-9]-)[0-9]{3}-[0-9]{2}-[0-9]{4}(?!-?[0-9])")
+# Strict: also skips numbers that are never issued (area 000, 666 or 9xx; group 00; serial 0000).
+_SSN_STRICT = re.compile(
     r"(?<![0-9])(?<![0-9]-)(?!000|666|9[0-9]{2})[0-9]{3}-(?!00)[0-9]{2}-(?!0000)[0-9]{4}(?!-?[0-9])"
 )
 
@@ -40,8 +43,13 @@ def find_emails(text: str) -> list[Match]:
     return _find("email", _EMAIL, text)
 
 
-def find_ssns(text: str) -> list[Match]:
-    return _find("ssn", _SSN, text)
+def find_ssns(text: str, *, strict: bool = True) -> list[Match]:
+    return _find("ssn", _SSN_STRICT if strict else _SSN_LOOSE, text)
 
 
 DETECTORS: dict[str, Callable[[str], list[Match]]] = {"email": find_emails, "ssn": find_ssns}
+
+
+def detectors_for(ssn_strict: bool) -> list[Callable[[str], list[Match]]]:
+    """The detectors to run; `ssn_strict` picks the SSN pattern (config `ssn_strict`)."""
+    return [find_emails, partial(find_ssns, strict=ssn_strict)]

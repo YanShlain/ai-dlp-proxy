@@ -59,6 +59,9 @@ class ProxyServer:
         self._ai_hosts = frozenset(config.ai_hosts)
         self._policy: dict[str, str] = dict(config.policy.model_dump())
         self._redact_types = frozenset(t for t, a in self._policy.items() if a == "redact")
+        # Only a non-default option is passed, so the call keeps its three-argument form (the
+        # tests replace inspect_body with a three-argument fake).
+        self._scan_options: dict[str, bool] = {"ssn_strict": True} if config.ssn_strict else {}
         self._timeout = config.idle_timeout_seconds
         self._server: asyncio.Server | None = None
         self._port = 0
@@ -251,10 +254,16 @@ class ProxyServer:
                 # scan.inspect_body is looked up at call time (tests monkeypatch it).
                 if len(data) >= OFFLOAD_BYTES:
                     outcome = await asyncio.to_thread(
-                        scan.inspect_body, data, req.get("content-type"), self._redact_types
+                        scan.inspect_body,
+                        data,
+                        req.get("content-type"),
+                        self._redact_types,
+                        **self._scan_options,
                     )
                 else:
-                    outcome = scan.inspect_body(data, req.get("content-type"), self._redact_types)
+                    outcome = scan.inspect_body(
+                        data, req.get("content-type"), self._redact_types, **self._scan_options
+                    )
                 action = decide(outcome.counts, self._policy)
                 counts, hints = outcome.counts, outcome.hints
                 data = outcome.body

@@ -4,15 +4,70 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from app.detectors import DETECTORS, Match
+from app.detectors import Match, detectors_for
 from app.http1 import BadRequest
 
 TOKENS = {"email": "[REDACTED_EMAIL]", "ssn": "[REDACTED_SSN]"}
 MAX_HINTS = 3
 # Sniffed JSON (A12): optional UTF-8 BOM, JSON whitespace, then { or [.
 _JSON_SNIFF = re.compile(rb"\A(?:\xef\xbb\xbf)?[ \t\r\n]*[\[{]")
+
+
+# Forms that hide a value from the detectors: invisible format characters (soft hyphen,
+# zero-width space and joiners, word joiner, BOM) are removed; full-width ASCII, the small
+# commercial at, %40 and &#64; become plain ASCII.
+_DISGUISED = re.compile(
+    r"[\u00ad\u180e\u200b-\u200f\u2060-\u2064\ufeff]|[\uff01-\uff5e]|\ufe6b|%40|&#64;"
+)
+SpanMap = Callable[[int, int], tuple[int, int]]
+
+
+def _plain(piece: str) -> str:
+    if len(piece) > 1 or piece == "\ufe6b":
+        return "@"  # %40, &#64; or the small commercial at
+    if "\uff01" <= piece <= "\uff5e":
+        return chr(ord(piece) - 0xFEE0)  # full-width ASCII
+    return ""  # invisible format character
+
+
+def normalize(text: str) -> tuple[str, SpanMap]:
+    """Return the text the detectors see, and a map from its spans back to `text`."""
+    if text.isascii() and "%40" not in text and "&#64;" not in text:
+        return text, lambda start, end: (start, end)
+    parts: list[str] = []
+    # One entry per replaced piece: normalized start, original start, new and old length.
+    norm_at: list[int] = []
+    pieces: list[tuple[int, int, int]] = []
+    pos = npos = 0
+    for m in _DISGUISED.finditer(text):
+        parts.append(text[pos : m.start()])
+        npos += m.start() - pos
+        new = _plain(m.group())
+        parts.append(new)
+        norm_at.append(npos)
+        pieces.append((m.start(), len(new), m.end() - m.start()))
+        npos += len(new)
+        pos = m.end()
+    if not pieces:
+        return text, lambda start, end: (start, end)
+    parts.append(text[pos:])
+
+    def to_orig(i: int, *, end: bool) -> int:
+        # For an end offset, place the last character, then step past it.
+        k = bisect_right(norm_at, i - end) - 1
+        if k < 0:
+            return i
+        orig, new_len, old_len = pieces[k]
+        inside = norm_at[k] + new_len
+        if i - end < inside:
+            return orig + (old_len if end else 0)
+        return orig + old_len + (i - inside)
+
+    return "".join(parts), lambda start, end: (to_orig(start, end=False), to_orig(end, end=True))
 
 
 @dataclass(frozen=True)
@@ -32,12 +87,15 @@ def mask(m: Match) -> str:
 @dataclass
 class _Scanner:
     redact_types: frozenset[str]
+    ssn_strict: bool = False
     counts: dict[str, int] = field(default_factory=dict)
     hints: dict[str, list[str]] = field(default_factory=dict)
     changed: bool = False
 
     def text(self, text: str) -> str:
-        matches = [m for detect in DETECTORS.values() for m in detect(text)]
+        # Detect on the normalized text, redact the matching span of the original text.
+        norm, to_orig = normalize(text)
+        matches = [m for detect in detectors_for(self.ssn_strict) for m in detect(norm)]
         if not matches:
             return text
         for m in matches:
@@ -51,12 +109,13 @@ class _Scanner:
             key=lambda m: (m.start, m.start - m.end),
         )
         parts: list[str] = []
-        pos = 0
+        pos = npos = 0
         for m in chosen:
-            if m.start < pos:
+            if m.start < npos:
                 continue
-            parts += [text[pos : m.start], TOKENS[m.type]]
-            pos = m.end
+            start, end = to_orig(m.start, m.end)
+            parts += [text[pos:start], TOKENS[m.type]]
+            pos, npos = end, m.end
         if not parts:
             return text
         self.changed = True
@@ -92,11 +151,11 @@ def _charset_is_utf8(content_type: str | None) -> bool:
     return True  # no charset: JSON is UTF-8 (RFC 8259)
 
 
-def _inspect_json(body: bytes, redact_types: frozenset[str]) -> ScanOutcome:
+def _inspect_json(body: bytes, redact_types: frozenset[str], ssn_strict: bool) -> ScanOutcome:
     # NaN/Infinity are parsed (lenient upstreams accept them), so their strings get scanned too.
     # utf-8-sig strips a leading BOM, so BOM-prefixed JSON is decoded and scanned too.
     obj = json.loads(body.decode("utf-8-sig"), object_pairs_hook=_Pairs)
-    scanner = _Scanner(redact_types)
+    scanner = _Scanner(redact_types, ssn_strict)
     new = scanner.walk(obj)
     if not scanner.changed:
         return ScanOutcome(body, scanner.counts, scanner.hints)  # unchanged: same bytes object
@@ -111,7 +170,10 @@ def _inspect_json(body: bytes, redact_types: frozenset[str]) -> ScanOutcome:
 
 
 def inspect_body(
-    body: bytes, content_type: str | None, redact_types: frozenset[str]
+    body: bytes,
+    content_type: str | None,
+    redact_types: frozenset[str],
+    ssn_strict: bool = False,
 ) -> ScanOutcome:
     """Scan as JSON when declared or sniffed (FR-20, A12), else as text.
 
@@ -125,14 +187,14 @@ def inspect_body(
             # UTF-16 or another charset cannot be decoded and scanned here: fail closed (row 17).
             raise BadRequest()
         try:
-            return _inspect_json(body, redact_types)
+            return _inspect_json(body, redact_types, ssn_strict)
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass  # not JSON or not UTF-8 (nothing was decoded): scan as text
         except (RecursionError, ValueError):
             # Too deep, or a valid number json.loads refuses (over 4300 digits): its \u escapes
             # cannot be scanned, so fail closed (A7 row 15).
             raise BadRequest() from None
-    scanner = _Scanner(redact_types)
+    scanner = _Scanner(redact_types, ssn_strict)
     new = scanner.text(body.decode("utf-8", "surrogateescape"))
     if not scanner.changed:
         return ScanOutcome(body, scanner.counts, scanner.hints)

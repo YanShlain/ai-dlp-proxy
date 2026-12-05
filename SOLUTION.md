@@ -10,8 +10,8 @@ they leave the machine.
   config says (section 1.2). Logs never hold a value, only type, count and masked hints (2.11).
 - Only hosts in `ai_hosts` are decrypted (MITM) or inspected, on HTTPS and plain HTTP. Other
   traffic passes through untouched (2.2, 2.3).
-- JSON is parsed, so escaped values such as `@` are caught (2.6). Text is normalized first
-  (2.17).
+- JSON is parsed, so escaped values such as `jane\u0040example.com` are caught (2.6). Text is
+  normalized first (2.17).
 - It fails open only if the scan code crashes (2.8). A request that cannot be scanned is refused.
   A blocked request sends nothing upstream.
 - Biggest limitation: the whole body is buffered (2.5), so a body over 10 MiB is passed unscanned
@@ -92,6 +92,10 @@ Other clients take the same `ca.pem`: `curl --cacert <ca.pem>`, or `SSL_CERT_FIL
 `REQUESTS_CA_BUNDLE` for Python. These replace the client's CA list instead of adding to it, so
 other HTTPS hosts fail verification. For more than a quick test, give them a bundle that holds
 both the system CAs and `ca.pem`.
+
+On Windows, the built-in `curl` also checks whether the certificate was revoked, and this local
+CA has no revocation list, so the request fails. Add `--ssl-no-revoke`; certificate verification
+stays on.
 
 
 ### 1.4. How to test the DLP proxy on Claude Code requests

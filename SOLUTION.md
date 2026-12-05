@@ -420,6 +420,39 @@ longer dashed IDs do not match.
   (`987-65-4320` to `4329`) and ITINs (`9xx-xx-xxxx`, tax IDs in the same format).
 - A format check cannot tell whether a number was ever issued.
 
+**Tricky inputs.** These are inputs that often trip a simple regex, and what the proxy does with
+each one.
+
+| Email input | Example | Result |
+|---|---|---|
+| Plus tag, subdomains, multi-part TLD | `a.b+tag@mail.example.co.uk` | Caught |
+| Upper case | `JANE@EXAMPLE.COM` | Caught |
+| Punctuation around it | `<a@b.io>`, `a@b.io.`, `mailto:x@y.io` | Caught, without the punctuation |
+| Hyphen right after it | `jane@corp.com-based` | Caught |
+| JSON escape | `jane\u0040example.com` | Caught (JSON is parsed) |
+| Hidden or look-alike characters | zero-width space, soft hyphen, full-width `＠`, `%40`, `&#64;` | Caught (normalization, 2.17) |
+| Shapes that are not emails | `foo@bar`, `@handle`, `react@18.3.1` | Not flagged (correct) |
+| Written out | `jane at example dot com` | Missed |
+| Quoted, IP-literal or non-ASCII | `"john doe"@x.com`, `a@[10.0.0.1]`, `jané@exämple.com` | Missed (rare in prompts) |
+
+| SSN input | Example | Result |
+|---|---|---|
+| Normal, in text or parentheses | `SSN: 123-45-6789.`, `(123-45-6789)` | Caught |
+| Fake-looking numbers | `000-12-3456`, `666-12-3456`, `900-12-3456` | Caught (`ssn_strict: false`, 2.16) |
+| Unicode dashes | `123–45–6789` | Caught (normalization, 2.17) |
+| Part of a longer number | `1123-45-67890`, `123-45-6789-1` | Not flagged (correct) |
+| Phone numbers and dates | `555-123-4567`, `2024-12-31` | Not flagged (correct) |
+| No dashes, or spaces | `123456789`, `123 45 6789` | Missed on purpose: the brief defines `AAA-GG-SSSS`, and any 9 digits would flag order IDs and timestamps |
+
+| Body input | Result |
+|---|---|
+| Email or SSN in a JSON key, nested arrays, repeated keys | Caught, and the body stays valid JSON |
+| JSON sent as `text/plain` | Parsed as JSON (2.6) |
+| Chunked, gzip or deflate body | Decoded, then scanned. `br` gets 415 |
+| Multi-MB body | Scanned in a worker thread (2.9) |
+| JSON followed by more text | 400, never forwarded (2.6) |
+| JSON with an invalid UTF-8 byte | Text-scanned, so an escaped `@` after the bad byte passes (section 3) |
+
 ## 5. Bonus items
 
 | Item | Status |

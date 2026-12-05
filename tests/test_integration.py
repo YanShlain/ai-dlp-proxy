@@ -1,4 +1,5 @@
-"""End to end through the proxy to the mock upstream: scenarios 3-7, 10-14, 16, 22-24, 32-34."""
+"""End to end through the proxy to the mock upstream: scenarios 3-7, 10-14, 16, 22-24, 32-34,
+85-88, 91-97, 99 and FM-34..FM-37."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import asyncio
 import gzip
 import json
 import logging
+import threading
 import zlib
 from collections.abc import AsyncIterator, Callable
 
@@ -13,15 +15,20 @@ import pytest
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
+import app.scan as scan_module
+from app.scan import ScanOutcome
+from app.server import ProxyServer
 from tests.conftest import ProxyHarness, proxied_client
 from tests.helpers import (
     MockUpstream,
     Pki,
     RawConn,
+    RawResponse,
     assert_proxy_error,
     client_context,
     eventually,
     log_events,
+    raw_exchange,
     request_bytes,
 )
 
@@ -500,3 +507,174 @@ async def test_api_transfer_encoding_other_than_chunked_gets_400(
     finally:
         conn.close()
     assert mock_http.requests == []
+
+
+# --------------------------------------------------------------------------- version 5
+
+ANSWER_SECONDS = 2.0  # design.md Performance SLA: each request answers within 2 s
+EN, EM, MINUS, ZWSP = "\u2013", "\u2014", "\u2212", "\u200b"
+ESCAPED_EMAIL = b"jane\\u0040x.io"  # the escape is six characters, so a text scan never sees "@"
+
+
+async def post_raw(
+    server: ProxyServer, mock: MockUpstream, body: bytes, content_type: str
+) -> RawResponse:
+    """POST through the proxy on a new raw connection; the answer must come within 2 s."""
+    host = f"127.0.0.1:{mock.port}"
+    data = request_bytes("POST", f"http://{host}/", host, [("Content-Type", content_type)], body)
+    return await raw_exchange(server.port, data, timeout=ANSWER_SECONDS)
+
+
+def assert_blocked_ssn(resp: RawResponse) -> None:
+    assert resp.status == 403, (resp.status, resp.body)
+    error = resp.json()["error"]
+    assert error["type"] == "blocked_by_dlp"
+    assert error["data_types"] == ["ssn"]
+
+
+async def test_edge_json_trailing_whitespace_and_brace_text(
+    proxies: ProxyHarness, mock_http: MockUpstream
+) -> None:
+    # Given both types on redact
+    server = await proxies.start()
+    # When JSON followed by whitespace only, and text that only starts like JSON, are proxied
+    found = await post_raw(server, mock_http, b'{"m":"a@b.io"}  \r\n\t', "text/plain")
+    clean = await post_raw(server, mock_http, b'{"a":1}   ', "text/plain")
+    brace = await post_raw(server, mock_http, b"{not json, a@b.com", "text/plain")
+    # Then all get 200: the JSON is JSON-scanned (scenario 91) or forwarded byte for byte, and
+    # the brace text is text-scanned (scenario 94)
+    assert [r.status for r in (found, clean, brace)] == [200, 200, 200]
+    bodies = [r.body for r in mock_http.requests]
+    assert bodies == [b'{"m":"[REDACTED_EMAIL]"}', b'{"a":1}   ', b"{not json, [REDACTED_EMAIL]"]
+    for req in mock_http.requests:
+        assert_single_content_length(req.headers, req.body)
+
+
+async def test_risk_fm34_unicode_dash_ssn_detected_and_redacted(
+    proxies: ProxyHarness, mock_http: MockUpstream
+) -> None:
+    """FM-34: an SSN written with Unicode dashes is not detected, or its redaction cuts the wrong
+    span."""
+    # Given the default config (both types on redact)
+    server = await proxies.start()
+    # When (a) an SSN with en dashes and (b) one with an en dash next to a ZWSP are proxied
+    a = await post_raw(server, mock_http, f"ssn 123{EN}45{EN}6789 ok".encode(), "text/plain")
+    b = await post_raw(server, mock_http, f"id 123{EN}45{ZWSP}{EN}6789 end".encode(), "text/plain")
+    # Then both get 200 and exactly the original span is replaced
+    assert (a.status, b.status) == (200, 200)
+    first, second = mock_http.requests
+    assert first.body == b"ssn [REDACTED_SSN] ok"
+    assert first.header_values("Content-Length") == ["21"]
+    assert second.body == b"id [REDACTED_SSN] end"
+    assert_single_content_length(second.headers, second.body)
+
+    # Given (c) a proxy with ssn on block
+    blocking = await proxies.start(policy={"email": "redact", "ssn": "block"})
+    # When an SSN with em dashes in JSON and one with minus signs in text are sent
+    json_body = ('{"m":"ssn 123' + EM + "45" + EM + '6789"}').encode()
+    in_json = await post_raw(blocking, mock_http, json_body, "application/json")
+    in_text = await post_raw(
+        blocking, mock_http, f"ssn 123{MINUS}45{MINUS}6789".encode(), "text/plain"
+    )
+    # Then both are blocked with data_types ["ssn"] and the mock receives nothing more
+    assert_blocked_ssn(in_json)
+    assert_blocked_ssn(in_text)
+    assert len(mock_http.requests) == 2
+
+
+async def test_risk_fm35_json_with_trailing_text_gets_400(
+    proxies: ProxyHarness, mock_http: MockUpstream
+) -> None:
+    """FM-35: JSON followed by trailing text falls back to the text scan, so an escaped value
+    passes."""
+    # Given a proxy with email on block
+    blocking = await proxies.start(policy={"email": "block", "ssn": "redact"})
+    # When complete JSON values followed by more text are sent, declared and sniffed
+    sends = [
+        (b'{"a":1} ' + ESCAPED_EMAIL, "text/plain"),
+        (b'{"a":1} ' + ESCAPED_EMAIL, "application/json"),
+        (b'{"a":1} x@example.com', "text/plain"),
+        (b'{"a":1}{"b":2}', "application/json"),
+        (b'{"a":1}\n{"b":2}', "application/json"),
+    ]
+    # Then each gets the 400 envelope with Connection: close and nothing reaches the mock
+    for body, content_type in sends:
+        resp = await post_raw(blocking, mock_http, body, content_type)
+        assert_proxy_error(resp.status, resp.headers, resp.body, 400)
+    # And under redact (scenario 88) the same holds for text and declared JSON
+    redacting = await proxies.start()
+    for content_type in ("text/plain", "application/json"):
+        resp = await post_raw(redacting, mock_http, b'{"a":1} x@example.com', content_type)
+        assert_proxy_error(resp.status, resp.headers, resp.body, 400)
+    assert mock_http.requests == []
+
+
+async def test_risk_fm36_duplicate_json_keys_kept_after_redaction(
+    proxies: ProxyHarness, mock_http: MockUpstream
+) -> None:
+    """FM-36: redaction collapses repeated JSON keys, so a pair is lost."""
+    # Given the default config (email on redact)
+    server = await proxies.start()
+    cases = [
+        (b'{"a":1,"a":"jane@x.com"}', b'{"a":1,"a":"[REDACTED_EMAIL]"}'),
+        (b'{"a@x.io":1,"b@y.io":2}', b'{"[REDACTED_EMAIL]":1,"[REDACTED_EMAIL]":2}'),
+        (b'{"o":{"k":"a@b.io","k":2}}', b'{"o":{"k":"[REDACTED_EMAIL]","k":2}}'),
+        (b'{"a":1,"a":2}', b'{"a":1,"a":2}'),
+    ]
+    # When each JSON body with repeated keys is proxied
+    for body, _ in cases:
+        resp = await post_raw(server, mock_http, body, "application/json")
+        assert resp.status == 200, (body, resp.body)
+    # Then the mock receives every pair, in order, with one matching Content-Length
+    assert [r.body for r in mock_http.requests] == [expected for _, expected in cases]
+    for req in mock_http.requests:
+        assert_single_content_length(req.headers, req.body)
+
+
+async def test_risk_fm37_scan_helper_keeps_offload_and_original_bytes(
+    proxies: ProxyHarness, mock_http: MockUpstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FM-37: the _scan refactor drops the worker-thread offload or the original-bytes rule."""
+    real_inspect = scan_module.inspect_body
+    on_main_thread: list[bool] = []
+
+    def recording(
+        body: bytes, content_type: str | None, redact_types: frozenset[str]
+    ) -> ScanOutcome:
+        on_main_thread.append(threading.current_thread() is threading.main_thread())
+        return real_inspect(body, content_type, redact_types)
+
+    # Given a 200 000-byte limit, both types on redact, and a recording inspect_body
+    monkeypatch.setattr(scan_module, "inspect_body", recording)
+    server = await proxies.start(max_body_bytes=200_000)
+    large = b"x" * 69_993 + b" a@b.io"
+    compressed = gzip.compress(b'{"m":"hello"}', mtime=0)
+    assert len(large) == 70_000
+    host = f"127.0.0.1:{mock_http.port}"
+    gzip_request = request_bytes(
+        "POST",
+        f"http://{host}/",
+        host,
+        [("Content-Type", "application/json"), ("Content-Encoding", "gzip")],
+        compressed,
+    )
+    # When (a) a 70 000-byte body, (b) a small body and (c) a clean gzip JSON body are proxied
+    a = await post_raw(server, mock_http, large, "text/plain")
+    after_a = list(on_main_thread)
+    b = await post_raw(server, mock_http, b"mail a@b.io", "text/plain")
+    after_b = list(on_main_thread)
+    c = await raw_exchange(server.port, gzip_request, timeout=ANSWER_SECONDS)
+    # Then (a) was scanned off the event loop thread and redacted
+    assert (a.status, b.status, c.status) == (200, 200, 200)
+    assert after_a == [False]
+    big, small, clean = mock_http.requests
+    assert len(big.body) == 69_993 + len(b" [REDACTED_EMAIL]")
+    assert big.body.endswith(b" [REDACTED_EMAIL]")
+    # And (b) was scanned on the event loop thread
+    assert after_b == [False, True]
+    assert small.body == b"mail [REDACTED_EMAIL]"
+    # And (c) went upstream as the identical compressed bytes
+    assert len(on_main_thread) == 3
+    assert clean.body == compressed
+    assert clean.header_values("Content-Encoding") == ["gzip"]
+    assert clean.header_values("Content-Length") == [str(len(compressed))]

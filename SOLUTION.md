@@ -18,7 +18,7 @@ they leave the machine.
   and logged (2.7). See section 3 for the rest.
 
 - Code: `app/` (9 small modules, about 1,450 lines)
-- Tests: `tests/`, 268 pytest tests (about 40 s)
+- Tests: `tests/`, 116 pytest tests (about 12 s)
 - Full specification: [`docs/design.md`](docs/design.md). Code comments and test names cite its
   IDs (FR-n requirements, FM-n failure modes).
 - SSN background: [`docs/ssn.md`](docs/ssn.md)
@@ -239,7 +239,8 @@ treated as JSON if it is declared JSON, or if it starts with `{` or `[` and pars
 `text/plain` label cannot hide it. This option is preferable because an escaped email such as
 `jane\u0040example.com` is caught, and a redacted body stays valid JSON. JSON that cannot be fully
 inspected (too deep, in another charset, or not writable after a redaction) gets 400 instead of a
-weaker text scan.
+weaker text scan. JSON followed by more text (`{"a":1} jane@x.com`) also gets 400. If a key
+repeats in one object, a redacted body keeps every pair, in order.
 
 As an alternative, a text scan of the raw body would be simpler, but it misses escaped values, and
 a redaction can break the JSON.
@@ -345,11 +346,12 @@ but misses a fake SSN such as `900-12-3456`.
 ---
 **2.17** Before the detectors run, the text is normalized. Invisible characters (soft hyphen,
 zero-width space, word joiner) are removed, and full-width characters, `%40` and `&#64;` become
-plain ASCII. Each match is mapped back to the original text, so only that span is redacted and
-the rest stays byte for byte. This option is preferable because a hidden character or an encoded
-`@` no longer hides a value, and plain ASCII text skips the step at no cost. The cost: a 10 MiB
-body packed with invisible characters took about 2.4 s to scan in a test, but this loop, unlike
-one `re` call, lets other connections run.
+plain ASCII. Unicode dashes (U+2010 to U+2015, such as the en dash and em dash, and the minus
+sign U+2212) become `-`. Each match is mapped back to the original text, so only that span is
+redacted and the rest stays byte for byte. This option is preferable because a hidden character
+or an encoded `@` no longer hides a value, and plain ASCII text skips the step at no cost. The
+cost: a large body packed with such characters is slower to scan, because each one goes through a
+Python loop instead of one `re` call.
 
 As an alternative, the detector regexes could allow these characters inside a match, but the
 patterns would become hard to read and still miss new tricks.
@@ -360,8 +362,8 @@ patterns would become hard to read and still miss new tricks.
 The cost of each design decision is listed with it in section 2. These are the other limitations.
 
 - **No HTTP pipelining.**
-- **Sniffing gaps:** JSON with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled
-  as text is text-scanned, so an escaped `@` inside it passes.
+- **Sniffing gaps:** a top-level JSON string, UTF-16 JSON labelled as text, or JSON with invalid
+  UTF-8 is text-scanned, so an escaped `@` inside it passes.
 - **Clients that ignore the proxy.** A client that ignores `HTTPS_PROXY` bypasses inspection
   completely.
 - **A block sticks to the conversation.** Chat clients resend the full history, so one blocked
@@ -373,12 +375,12 @@ The cost of each design decision is listed with it in section 2. These are the o
 - **A gzip body can claim to be oversized.** The proxy trusts the size in the last 4 bytes of a
   gzip stream, so a small body that claims more than the limit skips the scan.
 - **Cert-pinned clients** fail the MITM handshake. There is no automatic fallback to a tunnel.
-- **Look-alike forms that are not normalized:** an en dash in an SSN (`123–45–6789`), other
-  percent-encoded characters (`%2E` for a dot), and a digit or `-` right after an email's TLD
-  (`jane@corp.com-based`).
+- **Look-alike forms that are not normalized:** other percent-encoded characters (`%2E` for a
+  dot), and a digit or `-` right after an email's TLD (`jane@corp.com-based`).
 - **Email TLDs are ASCII letters only**, so punycode TLDs (`xn--p1ai`) are missed.
 - **JSON key collisions.** Keys are scanned and redacted too. If a redaction makes two keys in one
-  object equal (`{"a@x.io":1,"b@x.io":2}`), the rebuilt object keeps only the later value.
+  object equal (`{"a@x.io":1,"b@x.io":2}`), both pairs are kept, so the upstream gets a repeated
+  key. Many JSON parsers then keep only the later value.
 - **Masked hints** reveal the first character of an email's local part (`a***@x.io`).
 - **Long head wait.** The 600 s wait for a response head does not notice a client that has already
   disconnected, so that socket is held until the head arrives or the timeout passes.
@@ -404,10 +406,12 @@ Each detector (`app/detectors.py`) is one function that returns `Match(type, sta
   2.17). Written-out forms (`jane at example dot com`) are not. That needs a different kind of
   detector.
 
-**SSN:** `AAA-GG-SSSS` with dashes only. With `ssn_strict: true` it also applies the SSA rules for
-numbers that are never issued: area `000`, `666` or `9xx`; group `00`; serial `0000` (see 2.16 and
-`docs/ssn.md`). The default is `false`, so these numbers are matched. Digit neighbours are
-excluded, so `1123-45-67890` and parts of longer dashed IDs do not match.
+**SSN:** `AAA-GG-SSSS` with dashes only. Unicode dashes (en dash, em dash, minus sign and the
+others in 2.17) count as dashes after normalization, so `123–45–6789` is found. With
+`ssn_strict: true` it also applies the SSA rules for numbers that are never issued: area `000`,
+`666` or `9xx`; group `00`; serial `0000` (see 2.16 and `docs/ssn.md`). The default is `false`,
+so these numbers are matched. Digit neighbours are excluded, so `1123-45-67890` and parts of
+longer dashed IDs do not match.
 
 - Lower false positives than "any 9 digits", but `123456789` and `123 45 6789` pass. Matching
   those would flag phone numbers, order IDs and timestamps all day. In production they should be
@@ -495,12 +499,22 @@ The tests are grouped with pytest markers, so one group runs on its own:
 
 | Marker | Tests | What it is |
 |---|---|---|
-| `acceptance` | 46 | End to end through the proxy: the brief's examples and edge cases, and which hosts are inspected on plain HTTP. **These prove the brief.** Run `uv run pytest -m acceptance` |
+| `acceptance` | 51 | End to end through the proxy: the brief's examples and edge cases, and which hosts are inspected on plain HTTP. **These prove the brief.** Run `uv run pytest -m acceptance` |
 | `security` | 18 | One test per failure mode (FM-n): fail open, gzip bomb, smuggling, no values in logs, shutdown |
-| `protocol` | 18 | Tunnel idle rule, kept headers, response timeout |
-| `unit` | 122 | Detectors, scanner, policy, config and Content-Type sniffing in isolation |
-| `perf` | 1 | The event loop stays responsive during a 5 MiB scan |
-| `builder` | 63 | Extra tests added during implementation |
+| `unit` | 47 | Detectors and text normalization in isolation |
+
+Each requirement of the brief (`docs/ORIGINAL_REQUIREMENTS.md`), the code that does it, and the
+test that proves it:
+
+| Brief item | Code | Test |
+|---|---|---|
+| 1 Proxy | `app/server.py` (`_handle`, `_connect`), `app/mitm.py`, `app/config.py` | `test_example_plain_http_redacts_json_body`, `test_example_mitm_https_redacts_for_ai_host`, `test_example_non_ai_host_is_tunneled_untouched`, `test_example_twenty_parallel_requests_all_succeed`, `tests/test_passthrough.py` |
+| 2 Detection | `app/detectors.py`, `app/scan.py` (`normalize`), `ProxyServer._scan` (worker thread) | `tests/test_detectors.py`, `test_risk_fm12_detector_backtracking`, `test_risk_fm37_scan_helper_keeps_offload_and_original_bytes` |
+| 3 Bodies | `app/scan.py` (`inspect_body`), `app/http1.py` (`read_body`, `upstream_head`) | `test_example_json_key_redacted_through_proxy`, `test_example_chunked_request_forwarded_with_content_length`, `test_risk_fm15_content_length_updated_after_redaction`, `test_risk_fm18_escaped_values_are_detected`, `test_risk_fm36_duplicate_json_keys_kept_after_redaction` |
+| 4 Policy | `app/policy.py` (`decide`), `app/config.py` | `test_example_block_returns_403_envelope_and_sends_nothing`, `test_example_mixed_actions_redact_ssn_keep_email`, `test_example_log_forwards_unchanged_and_logs_counts` |
+| 5 Security | `app/logs.py`, `ProxyServer._scan` (fail open), `_forward` (502), `ProxyServer.stop` | `test_risk_fm1_inspection_crash_fails_open`, `test_risk_fm8_no_sensitive_values_in_logs`, `test_risk_fm5_upstream_unreachable_gets_502`, `test_risk_fm6_upstream_tls_failure_gets_502`, `test_risk_fm14_graceful_shutdown_with_requests_in_flight` |
+| 6 Tests | `tests/test_detectors.py`, `tests/test_integration.py` | `uv run pytest -q` |
+| 7 Claude Code | `scripts/claude-via-proxy.ps1`, `scripts/claude-via-proxy.sh`, SOLUTION.md 1.4 | manual run, `docs/demo-redact.png`, `docs/demo-block.png` (no automated test) |
 
 The markers are set by file in `tests/conftest.py`, so the locked test files are untouched. The
 mock upstreams and a throwaway test CA are created in `tests/conftest.py`. No network access

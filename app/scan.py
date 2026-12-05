@@ -19,9 +19,11 @@ _JSON_SNIFF = re.compile(rb"\A(?:\xef\xbb\xbf)?[ \t\r\n]*[\[{]")
 
 # Forms that hide a value from the detectors: invisible format characters (soft hyphen,
 # zero-width space and joiners, word joiner, BOM) are removed; full-width ASCII, the small
-# commercial at, %40 and &#64; become plain ASCII.
+# commercial at, %40 and &#64; become plain ASCII; the Unicode dashes (U+2010-U+2015, minus
+# sign U+2212) become "-" one for one (FR-26).
 _DISGUISED = re.compile(
     r"[\u00ad\u180e\u200b-\u200f\u2060-\u2064\ufeff]|[\uff01-\uff5e]|\ufe6b|%40|&#64;"
+    r"|[\u2010-\u2015\u2212]"
 )
 SpanMap = Callable[[int, int], tuple[int, int]]
 
@@ -31,6 +33,8 @@ def _plain(piece: str) -> str:
         return "@"  # %40, &#64; or the small commercial at
     if "\uff01" <= piece <= "\uff5e":
         return chr(ord(piece) - 0xFEE0)  # full-width ASCII
+    if "\N{HYPHEN}" <= piece <= "\N{HORIZONTAL BAR}" or piece == "\N{MINUS SIGN}":
+        return "-"  # Unicode dash or minus sign
     return ""  # invisible format character
 
 
@@ -91,6 +95,7 @@ class _Scanner:
     counts: dict[str, int] = field(default_factory=dict)
     hints: dict[str, list[str]] = field(default_factory=dict)
     changed: bool = False
+    repeated: bool = False
 
     def text(self, text: str) -> str:
         # Detect on the normalized text, redact the matching span of the original text.
@@ -126,9 +131,14 @@ class _Scanner:
         if isinstance(obj, str):
             return self.text(obj)
         if isinstance(obj, _Pairs):
-            # Every pair is scanned, keys too, so values of repeated keys are never skipped;
-            # the rebuilt dict keeps the later value of a repeated or colliding key.
-            return {self.text(k): self.walk(v) for k, v in obj}
+            # Every pair is scanned, keys too, so values of repeated keys are never skipped.
+            # FR-28: a dict only when no scanned key repeats; otherwise keep every pair in order.
+            pairs = _Pairs((self.text(k), self.walk(v)) for k, v in obj)
+            rebuilt = dict(pairs)
+            if len(rebuilt) == len(pairs):
+                return rebuilt
+            self.repeated = True
+            return pairs
         if isinstance(obj, list):
             return [self.walk(v) for v in obj]
         return obj
@@ -136,6 +146,17 @@ class _Scanner:
 
 class _Pairs(list[tuple[str, object]]):
     """A JSON object as all of its (key, value) pairs, duplicates included."""
+
+
+def _dump(obj: object) -> str:
+    """Compact JSON like json.dumps, but an object given as _Pairs keeps repeated keys (FR-28)."""
+    if isinstance(obj, (dict, _Pairs)):  # _Pairs before list: it subclasses list
+        items = obj.items() if isinstance(obj, dict) else obj
+        inner = ",".join(f"{json.dumps(k, ensure_ascii=False)}:{_dump(v)}" for k, v in items)
+        return "{" + inner + "}"
+    if isinstance(obj, list):
+        return "[" + ",".join(_dump(v) for v in obj) + "]"
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
 
 
 def _is_json(content_type: str | None) -> bool:
@@ -160,7 +181,10 @@ def _inspect_json(body: bytes, redact_types: frozenset[str], ssn_strict: bool) -
     if not scanner.changed:
         return ScanOutcome(body, scanner.counts, scanner.hints)  # unchanged: same bytes object
     try:
-        out = json.dumps(new, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if scanner.repeated:
+            out = _dump(new)  # repeated keys: the pair-preserving encoder (FR-28)
+        else:
+            out = json.dumps(new, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         encoded = out.encode("utf-8")
     except ValueError:
         # NaN, 1e999 or a lone \ud800: the redaction cannot be applied, so fail closed
@@ -178,7 +202,7 @@ def inspect_body(
     """Scan as JSON when declared or sniffed (FR-20, A12), else as text.
 
     Raises BadRequest for JSON that was parsed but cannot be fully inspected and redacted
-    (A7 rows 15-17).
+    (A7 rows 15-17), and for a complete JSON value followed by more text (FR-27).
     """
     declared = _is_json(content_type)
     # FR-20: the Content-Type is not trusted; a body that looks like JSON is parsed as JSON.
@@ -188,8 +212,13 @@ def inspect_body(
             raise BadRequest()
         try:
             return _inspect_json(body, redact_types, ssn_strict)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            pass  # not JSON or not UTF-8 (nothing was decoded): scan as text
+        except json.JSONDecodeError as exc:
+            if exc.msg == "Extra data":
+                # FR-27: JSON followed by trailing text is never text-scanned: fail closed.
+                raise BadRequest() from None
+            # not JSON: scan as text
+        except UnicodeDecodeError:
+            pass  # not UTF-8 (nothing was decoded): scan as text
         except (RecursionError, ValueError):
             # Too deep, or a valid number json.loads refuses (over 4300 digits): its \u escapes
             # cannot be scanned, so fail closed (A7 row 15).

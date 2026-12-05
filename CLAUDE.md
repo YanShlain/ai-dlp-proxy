@@ -12,4 +12,5 @@
   what you are about to do before long-running steps.
 - The DLP proxy design is in `docs/design.md`; decisions and limitations are in `SOLUTION.md`.
   The factory job files (spec, tests, walkthrough, progress) are in `docs/ai-dlp-proxy/`.
+  The suite is 116 tests (acceptance, detectors, risk); the scan block is `ProxyServer._scan()`.
 - Never commit secrets. Don't push or open pull requests unless the user asks.

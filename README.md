@@ -33,11 +33,14 @@ curl -x http://127.0.0.1:3636 -H "Content-Type: application/json" \
 
 Without that entry the same request is forwarded as sent and logged with `"action":"passthrough"`.
 
+Version 5 notes: a complete JSON value followed by text gets 400, repeated JSON keys are kept
+after a redaction, and SSNs written with Unicode dashes (`123–45–6789`) are found.
+
 ## Tests
 
 ```
-uv run pytest -q                 # 268 tests, about 40 s
-uv run pytest -m acceptance      # the 46 end-to-end tests that prove the brief
+uv run pytest -q                 # 116 tests, about 12 s
+uv run pytest -m acceptance      # the 51 end-to-end tests that prove the brief
 uv run ruff check .
 uv run mypy --strict app tests
 ```

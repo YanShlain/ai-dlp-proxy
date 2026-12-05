@@ -21,7 +21,7 @@ the code; `tests/builder/` holds extra internal tests added during implementatio
 - FR-5 Email detector: a function returning a list of (type, start, end, value). A practical pattern; the trade-offs are written in the README.
 - FR-6 SSN detector: same return shape, format AAA-GG-SSSS. Impossible numbers are not matched: area 000, 666 or 900-999; group 00; serial 0000. Test: `123-45-6789` is found; `000-12-3456`, `666-12-3456`, `900-12-3456`, `123-00-6789`, `123-45-0000` are not.
 - FR-7 Scanning multi-MB bodies must not block the event loop: bodies above a size threshold are scanned in a worker thread or process. Test: while a 5 MB body is being scanned, a concurrent small request still gets a response (a responsiveness check, not a timing benchmark).
-- FR-8 JSON bodies: scan string values and object keys (on the decoded string), replace inside them, and re-serialize so the result is valid JSON. If redaction makes two keys in one object equal, the later one wins (documented in the README). Non-JSON bodies are scanned as UTF-8 text. Decisions already implemented: JSON that cannot be re-encoded or is nested too deeply gets 400 (row 15); bare NaN/Infinity is parsed and scanned (row 16); JSON is decoded as `utf-8-sig`, and JSON declared in UTF-16 or another charset gets 400 (row 17).
+- FR-8 JSON bodies: scan string values and object keys (on the decoded string), replace inside them, and re-serialize so the result is valid JSON. If a key repeats in one object, or redaction makes two keys equal, every pair is kept in order (v5, FR-28). Non-JSON bodies are scanned as UTF-8 text. Decisions already implemented: JSON that cannot be re-encoded or is nested too deeply gets 400 (row 15); bare NaN/Infinity is parsed and scanned (row 16); JSON is decoded as `utf-8-sig`, and JSON declared in UTF-16 or another charset gets 400 (row 17).
 - FR-9 After a change, Content-Length is correct. Chunked request bodies are decoded, scanned and forwarded correctly (re-sent with a correct Content-Length).
 - FR-10 The YAML policy file maps each type (`email`, `ssn`) to `redact`, `block` or `log`. Every type must be listed. A missing file, an unreadable or invalid file, a missing type, an unknown type or an unknown action is a startup error (non-zero exit, clear message). Across the types found in one request, block beats redact, and redact beats log.
 - FR-11 `redact` replaces each match with `[REDACTED_EMAIL]` or `[REDACTED_SSN]` and forwards. `block` returns 403 with an Anthropic-style error envelope listing the data types found, never the values; nothing goes upstream. `log` forwards unchanged and logs. Proposed body: `{"type":"error","error":{"type":"blocked_by_dlp","message":"Blocked by the DLP proxy: the request contains email, ssn. Your login is fine. Remove the data and clear the conversation (in Claude Code: /clear), because the history is resent with every message.","data_types":["email","ssn"]}}`.
@@ -33,7 +33,7 @@ the code; `tests/builder/` holds extra internal tests added during implementatio
 - FR-17 Tests: pytest unit tests for both detectors, plus one integration test through the proxy to a local mock server (redact and block paths).
 - FR-18 Claude Code demo: README steps and a helper command using `HTTPS_PROXY=http://127.0.0.1:3636` and `NODE_EXTRA_CA_CERTS=<ca.pem>`, with TLS verification left on. The user runs it and shows the result.
 - FR-19 Dedicated document `docs/ssn.md`: what a US Social Security Number is, the AAA-GG-SSSS structure, which numbers are valid or invalid and why, and a link to the official source (Social Security Administration, SSN randomization: https://www.ssa.gov/employer/randomization.html). It also states that the detector checks the format and these rules only, and cannot know whether a number was ever issued.
-- FR-20 (change v2) Content sniffing: whatever the Content-Type says, a body whose first non-whitespace byte is `{` or `[` is tried with `json.loads`. If it parses, it gets the full JSON scan (keys and decoded values). If it does not parse, it stays text-scanned and is not rejected. Test: a body `{"a":"x@example.com"}` labelled `text/plain` is blocked under `email: block` and redacted under `email: redact` (valid JSON out); `{not json, a@b.com` labelled `text/plain` is text-scanned and gets no 400.
+- FR-20 (change v2) Content sniffing: whatever the Content-Type says, a body whose first non-whitespace byte is `{` or `[` is tried with `json.loads`. If it parses, it gets the full JSON scan (keys and decoded values). If it does not parse, it stays text-scanned and is not rejected, except a complete JSON value followed by more text, which gets 400 (v5, FR-27). Test: a body `{"a":"x@example.com"}` labelled `text/plain` is blocked under `email: block` and redacted under `email: redact` (valid JSON out); `{not json, a@b.com` labelled `text/plain` is text-scanned and gets no 400.
 - FR-21 (change v2) A request with more than one `Content-Type` header (or a comma-joined list such as `application/json, text/plain`) gets 400 in the existing error envelope and is never forwarded. Test: two Content-Type headers on a request to a mock upstream give 400 and nothing reaches upstream.
 - FR-22 (change v3) Raw tunnel idle rule: for a CONNECT to a host that is not in the AI-hosts list, the tunnel stays open while bytes move in either direction. It is closed only when neither direction moved for `idle_timeout_seconds`. Test: with a short idle timeout, a client that stays silent while the server keeps sending (and the reverse) is not cut off for longer than the timeout; a tunnel where both sides are silent is closed after about the timeout.
 - FR-23 (change v3) Host and Content-Type survive `Connection`: a `Connection` header from the client that lists `host` or `content-type` does not remove that header from the request sent upstream. Other tokens listed in `Connection` are still removed, as are hop-by-hop headers. Test: a request with `Connection: host, content-type` reaches the mock upstream with its Host and Content-Type headers intact (fixes the v1 round 7 review note: `Connection: host` sent the request upstream with no Host header).
@@ -98,9 +98,10 @@ Choices that the requirements leave open. None changes the scope.
 - A11 Docker is skipped: the proxy must run on the same machine as the client. Deployment is local only.
 - A12 (v2, FR-20) Sniff rule. "Starts with `{` or `[`" means: after an optional UTF-8 BOM
   (`EF BB BF`) and any run of JSON whitespace (space, tab, CR, LF), the first byte is `{` or `[`.
-  A sniffed body goes through the same JSON path as declared JSON: only `json.JSONDecodeError` and
-  `UnicodeDecodeError` fall back to the text scan; `RecursionError`, the oversized-integer
-  `ValueError` and a re-encode failure give 400 (row 15). The charset 400 of row 17 applies only
+  A sniffed body goes through the same JSON path as declared JSON: a `UnicodeDecodeError`, or a
+  `json.JSONDecodeError` other than trailing text, falls back to the text scan. A complete JSON
+  value followed by more text (`Extra data`) gives 400 (v5, FR-27), and so do `RecursionError`,
+  the oversized-integer `ValueError` and a re-encode failure (row 15). The charset 400 of row 17 applies only
   to a declared JSON media type.
 - A13 (v2, FR-21) Repeated Content-Type rule. 400 when the request has two or more
   `Content-Type` header lines, or when the single value has a comma before its first `;`. A comma
@@ -331,8 +332,8 @@ with `bytes([92]) + b"u0040"` so no literal `@` appears in the body bytes.
 
 26. JSON escape: body `{"m":"a` ESC `b.io"}` declared `application/json` is scanned on the decoded
     string, so the mock receives `{"m":"[REDACTED_EMAIL]"}` (FR-8, clarification 11).
-27. Key collision: `{"a@x.io":1,"b@y.io":2}` becomes `{"[REDACTED_EMAIL]":2}`. The later key wins
-    (FR-8).
+27. Key collision: `{"a@x.io":1,"b@y.io":2}` becomes `{"[REDACTED_EMAIL]":1,"[REDACTED_EMAIL]":2}`.
+    Both pairs are kept (FR-8, FR-28).
 28. Overlap: text `123-45-6789@example.com` with both on redact becomes `[REDACTED_EMAIL]`. The
     earliest-starting, then longest, match wins the span. Both types count as found.
 29. Several matches: `a@b.io and c@d.io` becomes `[REDACTED_EMAIL] and [REDACTED_EMAIL]`.
@@ -532,11 +533,12 @@ so tests can monkeypatch `app.scan.inspect_body`. `upstream_ssl=None` means
   whose `charset` is not `utf-8`/`utf8` gets 400 before parsing (row 17). Parsing is
   `json.loads(body.decode("utf-8-sig"), object_pairs_hook=<pairs list>)`. Keys and string values
   are scanned recursively. When something is redacted, the body is re-encoded with
-  `json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)` as UTF-8, where a
-  repeated or colliding key keeps the later value.
-- When the JSON attempt fails: `json.JSONDecodeError` or `UnicodeDecodeError` give a text scan;
-  `RecursionError`, another `ValueError` from `json.loads`, or a `ValueError` from re-encoding give
-  400 (row 15).
+  `json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)` as UTF-8; an
+  object with a repeated or colliding key keeps every pair in order (`_dump`, FR-28).
+- When the JSON attempt fails: `UnicodeDecodeError`, or a `json.JSONDecodeError` other than
+  trailing text, gives a text scan. A complete JSON value followed by more text (`Extra data`)
+  gives 400 (v5, FR-27). `RecursionError`, another `ValueError` from `json.loads`, or a
+  `ValueError` from re-encoding give 400 (row 15).
 - Text: `body.decode("utf-8", "surrogateescape")`, replace, then encode the same way.
 - Reading: a declared `Content-Length` above the limit gets 413 before any body byte is read and
   without sending `100 Continue`. Chunked: the sum of chunk sizes is checked as each chunk header
@@ -668,8 +670,8 @@ STORAGE is none.
     most `upstream_response_timeout_seconds` (600 s), then 502 (FM-26). A raw tunnel kept alive by
     one byte per idle window lives as long as the peers want; it carries no inspected traffic, and
     the bound on both is the process's connection count (Scaling).
-- Residual (documented, not fixed): near-JSON (trailing garbage, a top-level JSON string) or JSON
-  in UTF-16 labelled as text is text-scanned, so a `@` inside it is not decoded.
+- Residual (documented, not fixed): a top-level JSON string, JSON in UTF-16 labelled as text, or
+  JSON with invalid UTF-8 is text-scanned, so a `\u0040` inside it is not decoded.
 - Out of scope (documented): authentication to the proxy (loopback only), scanning URL, headers
   or responses, and other PII types.
 

@@ -11,8 +11,11 @@ Inspection scope: only hosts in `ai_hosts` are inspected, for HTTPS (MITM) and p
 The decision uses the target host, never the `Host` header. Other hosts pass untouched: CONNECT
 gets a raw tunnel, plain HTTP is streamed as sent (framing checks only). `tests/conftest.py` lists
 `localhost` and `127.0.0.1` in `ai_hosts` so the tests reach the inspected path.
-Known limitation: JSON with trailing garbage, a top-level JSON string, or UTF-16 JSON labelled as
-text is text-scanned, so an escaped `@` passes (see `SOLUTION.md`, Known limitations).
+A complete JSON value followed by text gets 400. Repeated JSON keys are kept after a redaction.
+Unicode dashes (U+2010 to U+2015, U+2212) count as `-` in SSNs. The scan block is
+`ProxyServer._scan()` in `app/server.py`.
+Known limitation: a top-level JSON string, UTF-16 JSON labelled as text, or JSON with invalid
+UTF-8 is text-scanned, so an escaped `@` passes (see `SOLUTION.md`, Known limitations).
 
 ### Stack
 
@@ -26,7 +29,8 @@ CA files under `data/ca`). Runs locally; no Docker.
 pyproject.toml  uv.lock  config.yaml
 app/        main.py (CLI), config.py, detectors.py, scan.py, policy.py,
             http1.py, mitm.py, server.py, logs.py
-tests/      locked acceptance and risk tests; tests/builder/ for builder-owned extras
+tests/      locked acceptance, detector and risk tests (116); tests/builder/ for builder-owned extras
+            (empty: v5 reduced the suite)
 scripts/    claude-via-proxy.ps1, claude-via-proxy.sh (Claude Code demo)
 docs/       design.md, ssn.md, ORIGINAL_REQUIREMENTS.md, OPTIONAL_REQUIREMENTS.md, demo screenshots
 .claude/    code-factory skill, its role agents (cf-*.md) and the karpathy-guidelines skill

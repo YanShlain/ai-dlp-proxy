@@ -231,6 +231,43 @@ class ProxyServer:
 
         return await self._forward(req, body, to, version, reader, writer, inspect)
 
+    async def _scan(
+        self, req: Message, body: http1.Body, host: str
+    ) -> tuple[bytes, str, dict[str, int], dict[str, list[str]]]:
+        """Scan the body and decide: (data to send, action, counts, hints) (FR-29)."""
+        data = body.data
+        action = "allow"
+        counts: dict[str, int] = {}
+        hints: dict[str, list[str]] = {}
+        try:
+            # scan.inspect_body is looked up at call time (tests monkeypatch it).
+            if len(data) >= OFFLOAD_BYTES:
+                outcome = await asyncio.to_thread(
+                    scan.inspect_body,
+                    data,
+                    req.get("content-type"),
+                    self._redact_types,
+                    **self._scan_options,
+                )
+            else:
+                outcome = scan.inspect_body(
+                    data, req.get("content-type"), self._redact_types, **self._scan_options
+                )
+            action = decide(outcome.counts, self._policy)
+            counts, hints = outcome.counts, outcome.hints
+            data = outcome.body
+        except ProxyError:
+            raise  # JSON that cannot be fully redacted is a 400, never fail-open
+        except Exception as exc:
+            # Fail open (FR-13): forward the original body.
+            logs.inspection_error(host, exc)
+            data, action = body.data, "allow"
+        if data is body.data:
+            # Unchanged by the scan, or fail-open: forward the original bytes, still
+            # compressed if they came compressed. Bytes change only after a redaction.
+            data = body.raw
+        return data, action, counts, hints
+
     async def _forward(
         self,
         req: Message,
@@ -256,33 +293,7 @@ class ProxyServer:
             logs.oversize_skipped(host, skip.reason)
             action = "skipped"
         elif data:
-            try:
-                # scan.inspect_body is looked up at call time (tests monkeypatch it).
-                if len(data) >= OFFLOAD_BYTES:
-                    outcome = await asyncio.to_thread(
-                        scan.inspect_body,
-                        data,
-                        req.get("content-type"),
-                        self._redact_types,
-                        **self._scan_options,
-                    )
-                else:
-                    outcome = scan.inspect_body(
-                        data, req.get("content-type"), self._redact_types, **self._scan_options
-                    )
-                action = decide(outcome.counts, self._policy)
-                counts, hints = outcome.counts, outcome.hints
-                data = outcome.body
-            except ProxyError:
-                raise  # JSON that cannot be fully redacted is a 400, never fail-open
-            except Exception as exc:
-                # Fail open (FR-13): forward the original body.
-                logs.inspection_error(host, exc)
-                data, action = body.data, "allow"
-            if data is body.data:
-                # Unchanged by the scan, or fail-open: forward the original bytes, still
-                # compressed if they came compressed. Bytes change only after a redaction.
-                data = body.raw
+            data, action, counts, hints = await self._scan(req, body, host)
 
         def log(status: int) -> None:
             duration = int((time.monotonic() - started) * 1000)
